@@ -1361,7 +1361,7 @@ function createSupabasePrivateStore(client: SupabaseClient): SocialDataStore {
     },
 
     async listThreadMessages(threadId) {
-      const paths = await listFolder(`dm_threads/${threadId}`, 150);
+      const paths = await listFolder(`dm_threads/${threadId}`, 300);
       const msgs = await readManyJson<DbDirectMessageRow>(paths);
       return msgs.sort((a, b) => a.created_at.localeCompare(b.created_at));
     },

@@ -31,6 +31,7 @@ import {
   fetchVideoById,
   logoutUser,
   recordVideoView,
+  subscribeChatThreads,
   subscribeNotifications,
   toggleFollowUser,
   toggleVideoLike,
@@ -190,6 +191,7 @@ export default function App() {
     chatClient.connect(currentUser.uid);
     syncUnreadCount();
 
+    const unsubFsThreads = subscribeChatThreads(currentUser.uid, syncUnreadCount);
     const unsub = chatClient.subscribe((event) => {
       if (event.type === 'message:new') {
         if (event.message.recipient_id === currentUser.uid) {
@@ -200,7 +202,23 @@ export default function App() {
       }
     });
 
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        syncUnreadCount();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    const fallbackTimer = setInterval(() => {
+      if (!chatClient.isConnected()) {
+        syncUnreadCount();
+      }
+    }, 15000);
+
     return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(fallbackTimer);
+      unsubFsThreads();
       unsub();
       chatClient.disconnect();
     };

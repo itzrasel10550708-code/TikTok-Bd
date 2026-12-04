@@ -535,12 +535,25 @@ export async function loginWithEmailPassword(identifier: string, password: strin
     }
   }
 
-  const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({identifier: cleanIdentifier, password}),
-  });
-  hasServerSession = true;
-  return res.user;
+  try {
+    const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({identifier: cleanIdentifier, password}),
+    });
+    hasServerSession = true;
+    return res.user;
+  } catch (err) {
+    const cleanUsername = cleanIdentifier.replace(/^@/, '').toLowerCase();
+    if (/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+      const fsUname = await getDoc(doc(db, 'usernames', cleanUsername)).catch(() => null);
+      if (fsUname?.exists()) {
+        throw new Error(
+          'This account uses email sign-in. Please enter your email address or tap Continue with Google.'
+        );
+      }
+    }
+    throw err;
+  }
 }
 
 export async function registerWithEmailPassword(
@@ -628,20 +641,34 @@ export async function logoutUser(): Promise<void> {
 
 // ==================== USER PROFILES & FOLLOWS ====================
 
-async function getViewerContext(viewerUid?: string): Promise<{
+async function getViewerContext(
+  viewerUid?: string,
+  includeServerFollows = true
+): Promise<{
   followingSet: Set<string>;
 }> {
   const followingSet = new Set<string>();
   if (!viewerUid) return {followingSet};
-  try {
-    const q = query(collection(db, 'follows'), where('followerId', '==', viewerUid));
-    const snap = await getDocs(q);
-    snap.forEach((d) => {
+
+  const [fsSnap, serverFollows] = await Promise.all([
+    !isServerUserUid(viewerUid)
+      ? getDocs(query(collection(db, 'follows'), where('followerId', '==', viewerUid))).catch(
+          () => null
+        )
+      : Promise.resolve(null),
+    includeServerFollows
+      ? serverApiFetch<{followingUserIds: string[]}>('/api/social/following-ids').catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (fsSnap) {
+    fsSnap.forEach((d) => {
       const fId = d.data().followingId;
       if (typeof fId === 'string') followingSet.add(fId);
     });
-  } catch {
-    // Ignore if unauthenticated
+  }
+  for (const fid of serverFollows?.followingUserIds || []) {
+    if (typeof fid === 'string' && fid) followingSet.add(fid);
   }
   return {followingSet};
 }
@@ -698,8 +725,18 @@ export async function fetchProfileByUsername(
 
   let isFollowing = false;
   if (viewerUid && viewerUid !== uid) {
-    const fSnap = await getDoc(doc(db, 'follows', `${viewerUid}_${uid}`)).catch(() => null);
-    isFollowing = Boolean(fSnap?.exists());
+    if (auth.currentUser && !isServerUserUid(viewerUid)) {
+      const fSnap = await getDoc(doc(db, 'follows', `${viewerUid}_${uid}`)).catch(() => null);
+      isFollowing = Boolean(fSnap?.exists());
+    }
+    if (!isFollowing) {
+      const serverFollows = await serverApiFetch<{followingUserIds: string[]}>(
+        '/api/social/following-ids'
+      ).catch(() => null);
+      if (serverFollows?.followingUserIds?.includes(uid)) {
+        isFollowing = true;
+      }
+    }
   }
 
   const isOwnOrAdmin = viewerUid === uid || viewerIsAdmin;
@@ -1253,7 +1290,7 @@ export async function fetchFeedVideos(
     serverApiFetch<ServerFeedPayload>('/api/social/feed').catch(() => null),
   ]);
 
-  const {followingSet} = await getViewerContext(viewerUid);
+  const {followingSet} = await getViewerContext(viewerUid, false);
   for (const fid of serverData?.overlays?.followingUserIds || []) {
     followingSet.add(fid);
   }
@@ -1634,7 +1671,7 @@ export async function fetchDiscoverAndSearch(
   const [fsResults, serverFeed, serverUsersRes] = await Promise.all([
     Promise.all([
       getDocs(query(collection(db, 'videos'), where('status', '==', 'approved'), limit(60))),
-      getDocs(query(collection(db, 'users'), where('isBanned', '==', false), limit(40))),
+      getDocs(query(collection(db, 'users'), where('isBanned', '==', false), limit(120))),
     ]).catch((err) => {
       handleFirestoreError(err, OperationType.LIST, 'discover');
     }),
@@ -1643,7 +1680,7 @@ export async function fetchDiscoverAndSearch(
   ]);
 
   const [videoSnap, userSnap] = fsResults;
-  const {followingSet} = await getViewerContext(viewerUid);
+  const {followingSet} = await getViewerContext(viewerUid, false);
   for (const fid of serverFeed?.overlays?.followingUserIds || []) {
     followingSet.add(fid);
   }
@@ -2166,6 +2203,96 @@ export async function toggleUserBanByAdmin(userId: string, ban: boolean): Promis
 
 // ==================== DIRECT MESSAGING (FOLLOW-GATED CHAT) ====================
 
+function buildCanonicalDmThreadId(uidA: string, uidB: string): string {
+  const [p1, p2] = [uidA, uidB].sort();
+  return `dm_${p1}__${p2}`;
+}
+
+function mapFirestoreDmThread(
+  viewerUid: string,
+  data: DocumentData
+): ChatThreadSummary {
+  const p1Id = String(data.participant1Id || '');
+  const p2Id = String(data.participant2Id || '');
+  const partnerIsP2 = p1Id === viewerUid;
+  const partnerUid = partnerIsP2 ? p2Id : p1Id;
+  const unread = partnerIsP2
+    ? Number(data.unread1Count || 0)
+    : Number(data.unread2Count || 0);
+
+  return {
+    thread_id: String(data.threadId || buildCanonicalDmThreadId(p1Id, p2Id)),
+    partner: {
+      uid: partnerUid,
+      username: String(
+        partnerIsP2 ? data.participant2Username || 'creator' : data.participant1Username || 'creator'
+      ),
+      display_name: String(
+        partnerIsP2
+          ? data.participant2DisplayName || 'Creator'
+          : data.participant1DisplayName || 'Creator'
+      ),
+      avatar_url: String(
+        partnerIsP2 ? data.participant2AvatarUrl || '' : data.participant1AvatarUrl || ''
+      ),
+    },
+    last_message: String(data.lastMessage || ''),
+    last_message_at: tsToIso(data.lastMessageAt),
+    last_sender_id: String(data.lastSenderId || ''),
+    unread_count: unread,
+    can_message: true,
+  };
+}
+
+function mapFirestoreDmMessage(id: string, data: DocumentData): DirectMessage {
+  return {
+    id,
+    thread_id: String(data.threadId || ''),
+    sender_id: String(data.senderId || ''),
+    recipient_id: String(data.recipientId || ''),
+    content: String(data.content || ''),
+    is_read: Boolean(data.isRead),
+    created_at: tsToIso(data.createdAt),
+  };
+}
+
+async function fetchFirestoreFollowingPartners(viewerUid: string): Promise<ChatPartnerInfo[]> {
+  try {
+    const fSnap = await getDocs(
+      query(collection(db, 'follows'), where('followerId', '==', viewerUid), limit(60))
+    );
+    const ids = [
+      ...new Set(
+        fSnap.docs
+          .map((d) => String(d.data().followingId || ''))
+          .filter((id) => Boolean(id) && id !== viewerUid)
+      ),
+    ];
+    const profiles = await Promise.all(
+      ids.map(async (fUid) => {
+        try {
+          const uSnap = await getDoc(doc(db, 'users', fUid));
+          if (!uSnap.exists()) return null;
+          const d = uSnap.data();
+          const uname = String(d.username || 'creator');
+          return {
+            uid: fUid,
+            username: uname,
+            display_name: String(d.displayName || uname),
+            avatar_url: String(d.avatarUrl || ''),
+            is_following: true,
+          } as ChatPartnerInfo;
+        } catch {
+          return null;
+        }
+      })
+    );
+    return profiles.filter((p): p is ChatPartnerInfo => p !== null);
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchFollowedUserIds(viewerUid?: string): Promise<string[]> {
   if (!viewerUid) return [];
   const {followingSet} = await getViewerContext(viewerUid);
@@ -2177,6 +2304,67 @@ export async function fetchChatThreads(viewerUid?: string): Promise<{
   followingPartners: ChatPartnerInfo[];
   unreadMessagesCount: number;
 }> {
+  if (auth.currentUser && (!viewerUid || auth.currentUser.uid === viewerUid)) {
+    const uid = auth.currentUser.uid;
+    const [q1Snap, q2Snap, fsFollowing, serverRes] = await Promise.all([
+      getDocs(query(collection(db, 'dmThreads'), where('participant1Id', '==', uid), limit(60))).catch(
+        () => null
+      ),
+      getDocs(query(collection(db, 'dmThreads'), where('participant2Id', '==', uid), limit(60))).catch(
+        () => null
+      ),
+      fetchFirestoreFollowingPartners(uid),
+      serverApiFetch<{
+        threads: ChatThreadSummary[];
+        followingPartners: ChatPartnerInfo[];
+        unreadMessagesCount: number;
+      }>('/api/social/messages/threads').catch(() => null),
+    ]);
+
+    const threadMap = new Map<string, ChatThreadSummary>();
+    const fsFollowingSet = new Set(fsFollowing.map((p) => p.uid));
+
+    for (const snap of [q1Snap, q2Snap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const mapped = mapFirestoreDmThread(uid, d.data());
+        mapped.partner.is_following = fsFollowingSet.has(mapped.partner.uid);
+        threadMap.set(mapped.thread_id, mapped);
+      }
+    }
+
+    if (serverRes) {
+      for (const st of serverRes.threads || []) {
+        if (!threadMap.has(st.thread_id)) {
+          threadMap.set(st.thread_id, st);
+        }
+      }
+    }
+
+    const partnerMap = new Map<string, ChatPartnerInfo>();
+    for (const fp of fsFollowing) {
+      partnerMap.set(fp.uid, fp);
+    }
+    if (serverRes) {
+      for (const sp of serverRes.followingPartners || []) {
+        if (!partnerMap.has(sp.uid)) {
+          partnerMap.set(sp.uid, sp);
+        }
+      }
+    }
+
+    const threads = [...threadMap.values()].sort((a, b) =>
+      b.last_message_at.localeCompare(a.last_message_at)
+    );
+    const unreadMessagesCount = threads.reduce((acc, t) => acc + t.unread_count, 0);
+
+    return {
+      threads,
+      followingPartners: [...partnerMap.values()],
+      unreadMessagesCount,
+    };
+  }
+
   const followedIds = await fetchFollowedUserIds(viewerUid);
   const queryStr =
     followedIds.length > 0 ? `?followingIds=${encodeURIComponent(followedIds.join(','))}` : '';
@@ -2187,11 +2375,110 @@ export async function fetchChatThreads(viewerUid?: string): Promise<{
   }>(`/api/social/messages/threads${queryStr}`);
 }
 
+export function subscribeChatThreads(
+  viewerUid: string,
+  onUpdate: () => void
+): Unsubscribe {
+  if (!auth.currentUser || isServerUserUid(viewerUid) || auth.currentUser.uid !== viewerUid) {
+    return () => {};
+  }
+  const q1 = query(collection(db, 'dmThreads'), where('participant1Id', '==', viewerUid), limit(60));
+  const q2 = query(collection(db, 'dmThreads'), where('participant2Id', '==', viewerUid), limit(60));
+  const qFollow = query(collection(db, 'follows'), where('followerId', '==', viewerUid), limit(60));
+
+  const u1 = onSnapshot(q1, () => onUpdate(), () => {});
+  const u2 = onSnapshot(q2, () => onUpdate(), () => {});
+  const u3 = onSnapshot(qFollow, () => onUpdate(), () => {});
+  return () => {
+    u1();
+    u2();
+    u3();
+  };
+}
+
 export async function fetchChatMessages(partnerUid: string): Promise<{
   partner: ChatPartnerInfo;
   canMessage: boolean;
   messages: DirectMessage[];
 }> {
+  if (auth.currentUser && !isServerUserUid(partnerUid)) {
+    const uid = auth.currentUser.uid;
+    const threadId = buildCanonicalDmThreadId(uid, partnerUid);
+
+    const [partnerSnap, followSnap, threadSnap, sentSnap, recvSnap] = await Promise.all([
+      getDoc(doc(db, 'users', partnerUid)).catch(() => null),
+      getDoc(doc(db, 'follows', `${uid}_${partnerUid}`)).catch(() => null),
+      getDoc(doc(db, 'dmThreads', threadId)).catch(() => null),
+      getDocs(
+        query(
+          collection(db, 'dmThreads', threadId, 'messages'),
+          where('senderId', '==', uid),
+          limit(500)
+        )
+      ).catch(() => null),
+      getDocs(
+        query(
+          collection(db, 'dmThreads', threadId, 'messages'),
+          where('recipientId', '==', uid),
+          limit(500)
+        )
+      ).catch(() => null),
+    ]);
+
+    const pData = partnerSnap?.exists() ? partnerSnap.data() : null;
+    const isFollowing = Boolean(followSnap?.exists());
+    const threadExists = Boolean(threadSnap?.exists());
+    const partner: ChatPartnerInfo = pData
+      ? {
+          uid: partnerUid,
+          username: String(pData.username || 'creator'),
+          display_name: String(pData.displayName || pData.username || 'Creator'),
+          avatar_url: String(pData.avatarUrl || ''),
+          is_following: isFollowing,
+        }
+      : {
+          uid: partnerUid,
+          username: 'creator',
+          display_name: 'Creator',
+          avatar_url: '',
+          is_following: isFollowing,
+        };
+
+    const msgMap = new Map<string, DirectMessage>();
+    const unreadIncomingIds: string[] = [];
+
+    for (const snap of [sentSnap, recvSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const mapped = mapFirestoreDmMessage(d.id, d.data());
+        msgMap.set(mapped.id, mapped);
+        if (mapped.recipient_id === uid && !mapped.is_read) {
+          unreadIncomingIds.push(mapped.id);
+        }
+      }
+    }
+
+    if (unreadIncomingIds.length > 0 && threadSnap?.exists()) {
+      await markFirestoreThreadReadInternal(uid, threadId, threadSnap.data(), unreadIncomingIds).catch(
+        () => {}
+      );
+      for (const id of unreadIncomingIds) {
+        const m = msgMap.get(id);
+        if (m) m.is_read = true;
+      }
+    }
+
+    const messages = [...msgMap.values()].sort((a, b) =>
+      a.created_at.localeCompare(b.created_at)
+    );
+
+    return {
+      partner,
+      canMessage: uid !== partnerUid,
+      messages,
+    };
+  }
+
   return serverApiFetch<{
     partner: ChatPartnerInfo;
     canMessage: boolean;
@@ -2199,21 +2486,216 @@ export async function fetchChatMessages(partnerUid: string): Promise<{
   }>(`/api/social/messages/${encodeURIComponent(partnerUid)}`);
 }
 
+export function subscribeChatThreadMessages(
+  viewerUid: string,
+  partnerUid: string,
+  onMessagesChange: () => void
+): Unsubscribe {
+  if (!auth.currentUser || isServerUserUid(viewerUid) || isServerUserUid(partnerUid)) {
+    return () => {};
+  }
+  const threadId = buildCanonicalDmThreadId(viewerUid, partnerUid);
+  const qSent = query(
+    collection(db, 'dmThreads', threadId, 'messages'),
+    where('senderId', '==', viewerUid),
+    limit(500)
+  );
+  const qRecv = query(
+    collection(db, 'dmThreads', threadId, 'messages'),
+    where('recipientId', '==', viewerUid),
+    limit(500)
+  );
+
+  const u1 = onSnapshot(qSent, () => onMessagesChange(), () => {});
+  const u2 = onSnapshot(qRecv, () => onMessagesChange(), () => {});
+  return () => {
+    u1();
+    u2();
+  };
+}
+
+async function markFirestoreThreadReadInternal(
+  viewerUid: string,
+  threadId: string,
+  threadData: DocumentData,
+  unreadMsgIds: string[]
+): Promise<void> {
+  const p1Id = String(threadData.participant1Id || '');
+  const p2Id = String(threadData.participant2Id || '');
+  const currentU1 = Number(threadData.unread1Count || 0);
+  const currentU2 = Number(threadData.unread2Count || 0);
+
+  const batch = writeBatch(db);
+  for (const msgId of unreadMsgIds.slice(0, 100)) {
+    batch.update(doc(db, 'dmThreads', threadId, 'messages', msgId), {isRead: true});
+  }
+
+  const nextU1 = viewerUid === p1Id ? 0 : currentU1;
+  const nextU2 = viewerUid === p2Id ? 0 : currentU2;
+  if ((viewerUid === p1Id && currentU1 > 0) || (viewerUid === p2Id && currentU2 > 0)) {
+    batch.update(doc(db, 'dmThreads', threadId), {
+      unread1Count: nextU1,
+      unread2Count: nextU2,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
+}
+
 export async function sendDirectMessage(
   partnerUid: string,
   content: string
 ): Promise<DirectMessage> {
+  const clean = content.trim().slice(0, 1000);
+  if (!clean) {
+    throw new Error('Message cannot be empty.');
+  }
+
+  if (auth.currentUser && !isServerUserUid(partnerUid)) {
+    const uid = auth.currentUser.uid;
+    if (uid === partnerUid) {
+      throw new Error('Invalid chat recipient.');
+    }
+    const threadId = buildCanonicalDmThreadId(uid, partnerUid);
+    const [p1Id, p2Id] = [uid, partnerUid].sort();
+
+    const [selfSnap, partnerSnap, threadSnap] = await Promise.all([
+      getDoc(doc(db, 'users', uid)),
+      getDoc(doc(db, 'users', partnerUid)),
+      getDoc(doc(db, 'dmThreads', threadId)).catch(() => null),
+    ]);
+
+    if (!partnerSnap.exists()) {
+      throw new Error('Recipient user not found.');
+    }
+
+    let selfData = selfSnap.exists() ? selfSnap.data() : null;
+    if (!selfData && auth.currentUser) {
+      const ensured = await ensureUserProfile(auth.currentUser);
+      selfData = {
+        username: ensured.username,
+        displayName: ensured.display_name,
+        avatarUrl: ensured.avatar_url,
+      };
+    }
+
+    const threadExists = Boolean(threadSnap?.exists());
+    const resolvedSelfData = selfData || {};
+    const partnerData = partnerSnap.data() || {};
+    const p1Data = p1Id === uid ? resolvedSelfData : partnerData;
+    const p2Data = p2Id === uid ? resolvedSelfData : partnerData;
+
+    const p1Username = String(p1Data.username || 'creator').slice(0, 24) || 'creator';
+    const p1DisplayName =
+      String(p1Data.displayName || p1Username).slice(0, 50) || p1Username;
+    const p1AvatarUrl = String(p1Data.avatarUrl || '').slice(0, 1000);
+
+    const p2Username = String(p2Data.username || 'creator').slice(0, 24) || 'creator';
+    const p2DisplayName =
+      String(p2Data.displayName || p2Username).slice(0, 50) || p2Username;
+    const p2AvatarUrl = String(p2Data.avatarUrl || '').slice(0, 1000);
+
+    const threadRef = doc(db, 'dmThreads', threadId);
+    const msgRef = doc(collection(db, 'dmThreads', threadId, 'messages'));
+    const batch = writeBatch(db);
+
+    if (!threadExists) {
+      batch.set(threadRef, {
+        threadId,
+        participant1Id: p1Id,
+        participant2Id: p2Id,
+        participant1Username: p1Username,
+        participant1DisplayName: p1DisplayName,
+        participant1AvatarUrl: p1AvatarUrl,
+        participant2Username: p2Username,
+        participant2DisplayName: p2DisplayName,
+        participant2AvatarUrl: p2AvatarUrl,
+        lastMessage: clean,
+        lastSenderId: uid,
+        lastMessageAt: serverTimestamp(),
+        unread1Count: p1Id === uid ? 0 : 1,
+        unread2Count: p2Id === uid ? 0 : 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const prev = threadSnap!.data() || {};
+      const nextU1 =
+        p1Id === partnerUid ? Number(prev.unread1Count || 0) + 1 : Number(prev.unread1Count || 0);
+      const nextU2 =
+        p2Id === partnerUid ? Number(prev.unread2Count || 0) + 1 : Number(prev.unread2Count || 0);
+      batch.update(threadRef, {
+        lastMessage: clean,
+        lastSenderId: uid,
+        lastMessageAt: serverTimestamp(),
+        unread1Count: nextU1,
+        unread2Count: nextU2,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(msgRef, {
+      threadId,
+      senderId: uid,
+      recipientId: partnerUid,
+      content: clean,
+      isRead: false,
+      createdAt: serverTimestamp(),
+    });
+
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `dmThreads/${threadId}/messages/${msgRef.id}`);
+    }
+
+    return {
+      id: msgRef.id,
+      thread_id: threadId,
+      sender_id: uid,
+      recipient_id: partnerUid,
+      content: clean,
+      is_read: false,
+      created_at: new Date().toISOString(),
+    };
+  }
+
   const res = await serverApiFetch<{message: DirectMessage}>(
     `/api/social/messages/${encodeURIComponent(partnerUid)}`,
     {
       method: 'POST',
-      body: JSON.stringify({content}),
+      body: JSON.stringify({content: clean}),
     }
   );
   return res.message;
 }
 
 export async function markChatThreadRead(partnerUid: string): Promise<void> {
+  if (auth.currentUser && !isServerUserUid(partnerUid)) {
+    const uid = auth.currentUser.uid;
+    const threadId = buildCanonicalDmThreadId(uid, partnerUid);
+    const [threadSnap, recvSnap] = await Promise.all([
+      getDoc(doc(db, 'dmThreads', threadId)).catch(() => null),
+      getDocs(
+        query(
+          collection(db, 'dmThreads', threadId, 'messages'),
+          where('recipientId', '==', uid),
+          limit(150)
+        )
+      ).catch(() => null),
+    ]);
+    if (!threadSnap?.exists() || !recvSnap) return;
+    const unreadIds = recvSnap.docs
+      .filter((d) => !d.data().isRead)
+      .map((d) => d.id);
+    if (unreadIds.length === 0) return;
+    await markFirestoreThreadReadInternal(uid, threadId, threadSnap.data(), unreadIds).catch(
+      () => {}
+    );
+    return;
+  }
+
   await serverApiFetch(`/api/social/messages/${encodeURIComponent(partnerUid)}/read`, {
     method: 'POST',
   });

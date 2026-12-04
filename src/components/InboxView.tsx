@@ -4,22 +4,27 @@ import {
   Check,
   CheckCheck,
   Heart,
-  Lock,
   Loader2,
   MessageCircle,
+  Search,
   Send,
   ShieldAlert,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {useCallback, useEffect, useRef, useState, type FormEvent} from 'react';
 import {chatClient} from '../lib/chatClient';
 import {
   fetchChatMessages,
   fetchChatThreads,
+  fetchDiscoverAndSearch,
+  isServerUserUid,
   markAllNotificationsRead,
   markChatThreadRead,
   markNotificationRead,
   sendDirectMessage,
+  subscribeChatThreadMessages,
+  subscribeChatThreads,
 } from '../lib/firebaseService';
 import {formatRelativeTime} from '../lib/format';
 import type {
@@ -59,7 +64,6 @@ export function InboxView({
   onSelectChatPartner,
   unreadMessagesCount,
   onUnreadMessagesCountChange,
-  onToggleFollow,
   onRequireAuth,
   onOpenVideoId,
   onSelectUser,
@@ -74,13 +78,15 @@ export function InboxView({
 
   const [messages, setMessages] = useState<DirectMessage[]>([]);
   const [threadPartner, setThreadPartner] = useState<ChatPartnerInfo | null>(activeChatPartner);
-  const [canMessage, setCanMessage] = useState(true);
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [chatError, setChatError] = useState('');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
-  const [followUnlocking, setFollowUnlocking] = useState(false);
   const [partnerTyping, setPartnerTyping] = useState(false);
+
+  const [creatorSearch, setCreatorSearch] = useState('');
+  const [directoryCreators, setDirectoryCreators] = useState<UserProfile[]>([]);
+  const [directoryLoading, setDirectoryLoading] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const typingClearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -124,7 +130,6 @@ export function InboxView({
         const res = await fetchChatMessages(partnerUid);
         if (activePartnerUidRef.current !== partnerUid) return;
         setThreadPartner(res.partner);
-        setCanMessage(res.canMessage);
         setMessages(res.messages);
         setChatError('');
         setThreads((prev) =>
@@ -180,7 +185,6 @@ export function InboxView({
           setMessages((prev) =>
             prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
           );
-          setCanMessage(true);
           setPartnerTyping(false);
           if (msg.recipient_id === currentUser.uid) {
             void markChatThreadRead(partnerUid).catch(() => {});
@@ -218,18 +222,68 @@ export function InboxView({
     };
   }, [currentUser?.uid, loadThreads, loadActiveThread]);
 
-  // Graceful fallback sync when WebSocket is unavailable (e.g., serverless host)
+  // Real-time Cloud Firestore DM subscriptions (works natively on Vercel & mobile)
+  useEffect(() => {
+    if (!currentUser) return;
+    const unsubThreads = subscribeChatThreads(currentUser.uid, () => {
+      void loadThreads(true);
+    });
+    return () => unsubThreads();
+  }, [currentUser?.uid, loadThreads]);
+
+  useEffect(() => {
+    if (!currentUser || !activeChatPartner) return;
+    const partnerUid = activeChatPartner.uid;
+    const unsubMsgs = subscribeChatThreadMessages(currentUser.uid, partnerUid, () => {
+      void loadActiveThread(partnerUid, true);
+    });
+    return () => unsubMsgs();
+  }, [currentUser?.uid, activeChatPartner?.uid, loadActiveThread]);
+
+  // Graceful fallback sync when WebSocket is unavailable (e.g. serverless Vercel)
+  // Covers both server-only sessions and mixed Firebase <-> srv_* conversations
   useEffect(() => {
     if (!currentUser || activeTab !== 'messages') return;
     const timer = setInterval(() => {
       if (chatClient.isConnected()) return;
-      void loadThreads(true);
-      if (activePartnerUidRef.current) {
-        void loadActiveThread(activePartnerUidRef.current, true);
+      const partnerUid = activePartnerUidRef.current;
+      if (isServerUserUid(currentUser.uid) || (partnerUid && isServerUserUid(partnerUid))) {
+        void loadThreads(true);
+        if (partnerUid) {
+          void loadActiveThread(partnerUid, true);
+        }
+      } else {
+        void loadThreads(true);
       }
-    }, 5500);
+    }, 5000);
     return () => clearInterval(timer);
   }, [currentUser?.uid, activeTab, loadThreads, loadActiveThread]);
+
+  // Load people directory inside Messages so newly registered users can find & follow creators
+  useEffect(() => {
+    if (!currentUser || activeTab !== 'messages') {
+      setDirectoryCreators([]);
+      return;
+    }
+    let active = true;
+    setDirectoryLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetchDiscoverAndSearch(creatorSearch, currentUser.uid);
+        if (active) {
+          setDirectoryCreators(res.creators.filter((c) => c.uid !== currentUser.uid));
+        }
+      } catch {
+        // Keep existing list on transient error
+      } finally {
+        if (active) setDirectoryLoading(false);
+      }
+    }, 180);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [currentUser?.uid, activeTab, creatorSearch]);
 
   if (!currentUser) {
     return (
@@ -240,7 +294,7 @@ export function InboxView({
           </div>
           <h2 className="text-xl font-bold">Messages & Activity</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Sign in to chat directly with creators you follow and get real-time notifications.
+            Sign in to chat directly with anyone on TikTok BD and get real-time notifications.
           </p>
           <button
             type="button"
@@ -301,19 +355,16 @@ export function InboxView({
     }
   }
 
-  async function handleFollowToUnlock() {
-    if (!activeChatPartner || followUnlocking) return;
-    setFollowUnlocking(true);
-    setChatError('');
-    try {
-      await onToggleFollow(activeChatPartner.uid);
-      await loadActiveThread(activeChatPartner.uid, true);
-      await loadThreads(true);
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Could not follow creator.');
-    } finally {
-      setFollowUnlocking(false);
-    }
+  function handleOpenCreatorChat(creator: UserProfile) {
+    if (!currentUser) return;
+    setThreadsError('');
+    onSelectChatPartner({
+      uid: creator.uid,
+      username: creator.username,
+      display_name: creator.display_name,
+      avatar_url: creator.avatar_url,
+      is_following: Boolean(creator.is_following),
+    });
   }
 
   function renderIcon(type: NotificationItem['type']) {
@@ -341,7 +392,7 @@ export function InboxView({
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Inbox</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Direct messages with creators you follow and account activity.
+            Direct messages with anyone on TikTok BD and account activity.
           </p>
         </div>
 
@@ -391,7 +442,30 @@ export function InboxView({
               activeChatPartner ? 'hidden md:flex' : 'flex'
             }`}
           >
-            {followingPartners.length > 0 && (
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800 shrink-0">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={creatorSearch}
+                  onChange={(e) => setCreatorSearch(e.target.value)}
+                  placeholder="Search people (@username) to message..."
+                  className="w-full h-9 pl-9 pr-8 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
+                />
+                {creatorSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setCreatorSearch('')}
+                    aria-label="Clear people search"
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {followingPartners.length > 0 && !creatorSearch.trim() && (
               <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2.5">
                   Following · Tap to Chat
@@ -426,21 +500,62 @@ export function InboxView({
             )}
 
             <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
-              {threadsLoading ? (
+              {threadsLoading && !creatorSearch.trim() ? (
                 <div className="py-12 flex items-center justify-center">
                   <Loader2 className="w-5 h-5 animate-spin text-rose-500" />
                 </div>
               ) : threadsError ? (
                 <div className="p-4 text-xs text-rose-500">{threadsError}</div>
-              ) : threads.length === 0 && quickStartFollowing.length === 0 ? (
-                <div className="p-6 text-center space-y-2 my-auto">
-                  <MessageCircle className="w-8 h-8 mx-auto text-slate-400" />
-                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                    No messages yet
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    Follow a creator from the feed, Discover, or their profile to unlock direct messaging.
-                  </p>
+              ) : creatorSearch.trim() ? (
+                <div>
+                  <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Search Results
+                  </div>
+                  {directoryLoading ? (
+                    <div className="py-10 flex items-center justify-center">
+                      <Loader2 className="w-5 h-5 animate-spin text-rose-500" />
+                    </div>
+                  ) : directoryCreators.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                      No accounts found matching "{creatorSearch.trim()}".
+                    </div>
+                  ) : (
+                    directoryCreators.map((creator) => (
+                      <div
+                        key={creator.uid}
+                        className="flex items-center justify-between gap-2.5 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-900/60"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSelectChatPartner({
+                              uid: creator.uid,
+                              username: creator.username,
+                              display_name: creator.display_name,
+                              avatar_url: creator.avatar_url,
+                              is_following: Boolean(creator.is_following),
+                            })
+                          }
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                        >
+                          <Avatar src={creator.avatar_url} name={creator.display_name} size="sm" />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold truncate">{creator.display_name}</p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                              @{creator.username}
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCreatorChat(creator)}
+                          className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors"
+                        >
+                          Message
+                        </button>
+                      </div>
+                    ))
+                  )}
                 </div>
               ) : (
                 <>
@@ -508,6 +623,69 @@ export function InboxView({
                         </div>
                       </button>
                     ))}
+
+                  {directoryCreators.filter((c) => !threadPartnerIds.has(c.uid)).length > 0 ? (
+                    <div>
+                      <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900/60 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        People on TikTok BD · Tap to Message
+                      </div>
+                      {directoryCreators
+                        .filter((c) => !threadPartnerIds.has(c.uid))
+                        .slice(0, 20)
+                        .map((creator) => (
+                          <div
+                            key={creator.uid}
+                            className="flex items-center justify-between gap-2.5 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-900/60"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSelectChatPartner({
+                                  uid: creator.uid,
+                                  username: creator.username,
+                                  display_name: creator.display_name,
+                                  avatar_url: creator.avatar_url,
+                                  is_following: Boolean(creator.is_following),
+                                })
+                              }
+                              className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                            >
+                              <Avatar
+                                src={creator.avatar_url}
+                                name={creator.display_name}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold truncate">{creator.display_name}</p>
+                                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                  @{creator.username}
+                                </p>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenCreatorChat(creator)}
+                              className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap transition-colors"
+                            >
+                              Message
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  ) : (
+                    threads.length === 0 &&
+                    quickStartFollowing.length === 0 && (
+                      <div className="p-6 text-center space-y-2 my-auto">
+                        <MessageCircle className="w-8 h-8 mx-auto text-slate-400" />
+                        <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                          No messages yet
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Search any user above or tap Message on any profile to start chatting right away.
+                        </p>
+                      </div>
+                    )
+                  )}
                 </>
               )}
             </div>
@@ -526,7 +704,7 @@ export function InboxView({
                 </div>
                 <h3 className="text-base font-bold">Select a conversation</h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs leading-relaxed">
-                  Pick any creator you follow from the left list or click Message on their profile to start chatting.
+                  Pick anyone from the left list, search by username, or tap Message on any profile to start chatting.
                 </p>
               </div>
             ) : (
@@ -587,9 +765,7 @@ export function InboxView({
                         Say hello to {threadPartner?.display_name || activeChatPartner.display_name}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                        {canMessage
-                          ? 'Messages update in real time.'
-                          : 'Follow this creator first to send your first message.'}
+                        Messages update in real time.
                       </p>
                     </div>
                   ) : (
@@ -636,65 +812,40 @@ export function InboxView({
                   </div>
                 )}
 
-                {/* Bottom Input or Follow-to-Unlock Guard */}
-                {!canMessage ? (
-                  <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#13161F] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-start sm:items-center gap-2.5">
-                      <div className="w-9 h-9 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
-                        <Lock className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <p className="text-xs font-bold">Follow required to send messages</p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Follow @{threadPartner?.username || activeChatPartner.username} to unlock chat.
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleFollowToUnlock}
-                      disabled={followUnlocking}
-                      className="h-10 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 whitespace-nowrap shrink-0"
-                    >
-                      {followUnlocking && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      Follow & Start Chat
-                    </button>
-                  </div>
-                ) : (
-                  <form
-                    onSubmit={handleSendMessage}
-                    className="p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#13161F] flex items-center gap-2 shrink-0"
+                {/* Message Composer */}
+                <form
+                  onSubmit={handleSendMessage}
+                  className="p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#13161F] flex items-center gap-2 shrink-0"
+                >
+                  <input
+                    type="text"
+                    value={draft}
+                    maxLength={1000}
+                    onChange={(e) => {
+                      setDraft(e.target.value);
+                      if (e.target.value.trim()) {
+                        chatClient.sendTyping(activeChatPartner.uid);
+                      }
+                    }}
+                    placeholder={`Message @${
+                      threadPartner?.username || activeChatPartner.username
+                    }...`}
+                    className="flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sending || !draft.trim()}
+                    aria-label="Send message"
+                    className="h-11 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0"
                   >
-                    <input
-                      type="text"
-                      value={draft}
-                      maxLength={1000}
-                      onChange={(e) => {
-                        setDraft(e.target.value);
-                        if (e.target.value.trim()) {
-                          chatClient.sendTyping(activeChatPartner.uid);
-                        }
-                      }}
-                      placeholder={`Message @${
-                        threadPartner?.username || activeChatPartner.username
-                      }...`}
-                      className="flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={sending || !draft.trim()}
-                      aria-label="Send message"
-                      className="h-11 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0"
-                    >
-                      {sending ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Send className="w-4 h-4" />
-                      )}
-                      <span className="hidden sm:inline">Send</span>
-                    </button>
-                  </form>
-                )}
+                    {sending ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    <span className="hidden sm:inline">Send</span>
+                  </button>
+                </form>
               </>
             )}
           </div>

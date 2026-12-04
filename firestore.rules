@@ -237,6 +237,63 @@ service cloud.firestore {
         (data.resolvedAt == null || data.resolvedAt is timestamp);
     }
 
+    function isValidDmThread(data, threadId) {
+      return data.keys().hasAll([
+          'threadId', 'participant1Id', 'participant2Id',
+          'participant1Username', 'participant1DisplayName', 'participant1AvatarUrl',
+          'participant2Username', 'participant2DisplayName', 'participant2AvatarUrl',
+          'lastMessage', 'lastSenderId', 'lastMessageAt',
+          'unread1Count', 'unread2Count', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'threadId', 'participant1Id', 'participant2Id',
+          'participant1Username', 'participant1DisplayName', 'participant1AvatarUrl',
+          'participant2Username', 'participant2DisplayName', 'participant2AvatarUrl',
+          'lastMessage', 'lastSenderId', 'lastMessageAt',
+          'unread1Count', 'unread2Count', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.threadId) &&
+        data.threadId == threadId &&
+        isValidId(data.participant1Id) &&
+        isValidId(data.participant2Id) &&
+        data.participant1Id < data.participant2Id &&
+        threadId == ('dm_' + data.participant1Id + '__' + data.participant2Id) &&
+        data.participant1Username is string && data.participant1Username.size() >= 1 && data.participant1Username.size() <= 24 &&
+        data.participant1DisplayName is string && data.participant1DisplayName.size() >= 1 && data.participant1DisplayName.size() <= 50 &&
+        data.participant1AvatarUrl is string && data.participant1AvatarUrl.size() <= 1000 &&
+        data.participant2Username is string && data.participant2Username.size() >= 1 && data.participant2Username.size() <= 24 &&
+        data.participant2DisplayName is string && data.participant2DisplayName.size() >= 1 && data.participant2DisplayName.size() <= 50 &&
+        data.participant2AvatarUrl is string && data.participant2AvatarUrl.size() <= 1000 &&
+        data.lastMessage is string && data.lastMessage.size() >= 1 && data.lastMessage.size() <= 1000 &&
+        isValidId(data.lastSenderId) &&
+        (data.lastSenderId == data.participant1Id || data.lastSenderId == data.participant2Id) &&
+        data.lastMessageAt is timestamp &&
+        data.unread1Count is int && data.unread1Count >= 0 &&
+        data.unread2Count is int && data.unread2Count >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDmMessage(data, threadId) {
+      return data.keys().hasAll([
+          'threadId', 'senderId', 'recipientId', 'content', 'isRead', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'threadId', 'senderId', 'recipientId', 'content', 'isRead', 'createdAt'
+        ]) &&
+        isValidId(data.threadId) &&
+        data.threadId == threadId &&
+        isValidId(data.senderId) &&
+        isValidId(data.recipientId) &&
+        data.senderId != data.recipientId &&
+        threadId == (data.senderId < data.recipientId
+          ? ('dm_' + data.senderId + '__' + data.recipientId)
+          : ('dm_' + data.recipientId + '__' + data.senderId)) &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+        data.isRead is bool &&
+        data.createdAt is timestamp;
+    }
+
     // ==================== COLLECTIONS ====================
 
     match /users/{userId} {
@@ -536,6 +593,91 @@ service cloud.firestore {
         incoming().keys().hasOnly(['autoModerateUploads', 'updatedAt']) &&
         incoming().autoModerateUploads is bool &&
         incoming().updatedAt == request.time;
+    }
+
+    match /dmThreads/{threadId} {
+      allow get: if isSignedIn() &&
+        isValidId(threadId) &&
+        (resource == null || existing().participant1Id == request.auth.uid || existing().participant2Id == request.auth.uid);
+
+      allow list: if isSignedIn() &&
+        (resource.data.participant1Id == request.auth.uid || resource.data.participant2Id == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+        isValidId(threadId) &&
+        isValidDmThread(incoming(), threadId) &&
+        incoming().lastSenderId == request.auth.uid &&
+        incoming().lastMessageAt == request.time &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(incoming().participant1Id)) &&
+        exists(/databases/$(database)/documents/users/$(incoming().participant2Id)) && (
+          (incoming().participant1Id == request.auth.uid &&
+            incoming().unread1Count == 0 &&
+            incoming().unread2Count == 1) ||
+          (incoming().participant2Id == request.auth.uid &&
+            incoming().unread2Count == 0 &&
+            incoming().unread1Count == 1)
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(threadId) &&
+        isValidDmThread(incoming(), threadId) &&
+        (existing().participant1Id == request.auth.uid || existing().participant2Id == request.auth.uid) &&
+        incoming().threadId == existing().threadId &&
+        incoming().participant1Id == existing().participant1Id &&
+        incoming().participant2Id == existing().participant2Id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Send new message and increment recipient unread count
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessage', 'lastSenderId', 'lastMessageAt', 'unread1Count', 'unread2Count', 'updatedAt'
+            ]) &&
+            incoming().lastSenderId == request.auth.uid &&
+            incoming().lastMessageAt == request.time) ||
+          // Action 2: Mark unread messages as read for self
+          (incoming().diff(existing()).affectedKeys().hasOnly(['unread1Count', 'unread2Count', 'updatedAt']) && (
+            (request.auth.uid == existing().participant1Id &&
+              incoming().unread1Count == 0 &&
+              incoming().unread2Count == existing().unread2Count) ||
+            (request.auth.uid == existing().participant2Id &&
+              incoming().unread2Count == 0 &&
+              incoming().unread1Count == existing().unread1Count)
+          ))
+        );
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+          isValidId(threadId) &&
+          isValidId(messageId) &&
+          (get(/databases/$(database)/documents/dmThreads/$(threadId)).data.participant1Id == request.auth.uid ||
+           get(/databases/$(database)/documents/dmThreads/$(threadId)).data.participant2Id == request.auth.uid);
+
+        allow list: if isSignedIn() &&
+          (resource.data.senderId == request.auth.uid || resource.data.recipientId == request.auth.uid);
+
+        allow create: if isSignedIn() &&
+          isValidId(threadId) &&
+          isValidId(messageId) &&
+          isValidDmMessage(incoming(), threadId) &&
+          incoming().senderId == request.auth.uid &&
+          incoming().isRead == false &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/dmThreads/$(threadId));
+
+        allow update: if isSignedIn() &&
+          isValidId(threadId) &&
+          isValidId(messageId) &&
+          isValidDmMessage(incoming(), threadId) &&
+          existing().recipientId == request.auth.uid &&
+          incoming().threadId == existing().threadId &&
+          incoming().senderId == existing().senderId &&
+          incoming().recipientId == existing().recipientId &&
+          incoming().content == existing().content &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) &&
+          incoming().isRead == true;
+      }
     }
   }
 }

@@ -204,7 +204,7 @@ export function DiscoverView({
                       </button>
                       {!isMe && (
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {creator.is_following && onMessageUser && (
+                          {onMessageUser && (
                             <button
                               type="button"
                               onClick={() =>
@@ -213,7 +213,7 @@ export function DiscoverView({
                                   username: creator.username,
                                   display_name: creator.display_name,
                                   avatar_url: creator.avatar_url,
-                                  is_following: true,
+                                  is_following: Boolean(creator.is_following),
                                 })
                               }
                               aria-label={`Message @${creator.username}`}

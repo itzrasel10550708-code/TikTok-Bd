@@ -178,6 +178,44 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["autoModerateUploads", "updatedAt"]
+    },
+    "DmThread": {
+      "title": "DmThread",
+      "description": "1-on-1 direct message conversation summary between two users.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "minLength": 5, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participant1Id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participant2Id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participant1Username": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "participant1DisplayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "participant1AvatarUrl": { "type": "string", "maxLength": 1000 },
+        "participant2Username": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "participant2DisplayName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "participant2AvatarUrl": { "type": "string", "maxLength": 1000 },
+        "lastMessage": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "lastSenderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unread1Count": { "type": "integer" },
+        "unread2Count": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "participant1Id", "participant2Id", "participant1Username", "participant1DisplayName", "participant1AvatarUrl", "participant2Username", "participant2DisplayName", "participant2AvatarUrl", "lastMessage", "lastSenderId", "lastMessageAt", "unread1Count", "unread2Count", "createdAt", "updatedAt"]
+    },
+    "DmMessage": {
+      "title": "DmMessage",
+      "description": "Individual direct message inside a dmThread subcollection.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "minLength": 5, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "content": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["threadId", "senderId", "recipientId", "content", "isRead", "createdAt"]
     }
   },
   "firestore": {
@@ -228,6 +266,14 @@
     "/appSettings/{settingId}": {
       "schema": { "$ref": "#/entities/AppSetting" },
       "description": "Platform moderation settings."
+    },
+    "/dmThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/DmThread" },
+      "description": "Direct message thread metadata between two users."
+    },
+    "/dmThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/DmMessage" },
+      "description": "Individual direct messages inside a thread."
     }
   }
 }

@@ -1119,6 +1119,24 @@ export function createAuthAndSocialRouter(
   });
 
   router.get(
+    '/social/following-ids',
+    optionalAuthenticatedUser,
+    async (req: AuthedMediaRequest, res) => {
+      if (!req.authedUser) {
+        res.json({followingUserIds: []});
+        return;
+      }
+      try {
+        const store = await resolveSocialStore(getSupabaseAdmin);
+        const followingUserIds = await store.listFollowingUids(req.authedUser.uid);
+        res.json({followingUserIds});
+      } catch {
+        res.json({followingUserIds: []});
+      }
+    }
+  );
+
+  router.get(
     '/social/users/by-username/:username',
     optionalAuthenticatedUser,
     async (req: AuthedMediaRequest, res) => {
@@ -1363,13 +1381,9 @@ export function createAuthAndSocialRouter(
     senderUid: string,
     recipientUid: string
   ): Promise<boolean> {
-    if (senderUid === recipientUid) return false;
-    const threadId = buildDmThreadId(senderUid, recipientUid);
-    const [followsTarget, threadExists] = await Promise.all([
-      isFollowingAuthoritative(store, senderUid, recipientUid),
-      store.hasThreadMessages(threadId),
-    ]);
-    return followsTarget || threadExists;
+    if (!senderUid || !recipientUid || senderUid === recipientUid) return false;
+    const recipient = await resolvePartnerProfile(store, recipientUid);
+    return Boolean(recipient);
   }
 
   function mapDmRow(r: DbDirectMessageRow) {
