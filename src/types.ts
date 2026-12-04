@@ -110,3 +110,31 @@ export interface AdminStats {
   total_comments: number;
   total_views: number;
 }
+
+export interface ChatPartnerInfo {
+  uid: string;
+  username: string;
+  display_name: string;
+  avatar_url: string;
+  is_following?: boolean;
+}
+
+export interface DirectMessage {
+  id: string;
+  thread_id: string;
+  sender_id: string;
+  recipient_id: string;
+  content: string;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface ChatThreadSummary {
+  thread_id: string;
+  partner: ChatPartnerInfo;
+  last_message: string;
+  last_message_at: string;
+  last_sender_id: string;
+  unread_count: number;
+  can_message: boolean;
+}

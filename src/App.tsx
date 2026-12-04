@@ -20,10 +20,14 @@ import {ProfileView} from './components/ProfileView';
 import {UploadView} from './components/UploadView';
 import {VideoFeed} from './components/VideoFeed';
 import {ReportModal, ShareModal} from './components/VideoModals';
+import {chatClient} from './lib/chatClient';
 import {auth} from './lib/firebase';
 import {
+  completeGoogleRedirectSignIn,
   ensureUserProfile,
+  fetchChatThreads,
   fetchFeedVideos,
+  fetchServerSessionUser,
   fetchVideoById,
   logoutUser,
   recordVideoView,
@@ -31,7 +35,7 @@ import {
   toggleFollowUser,
   toggleVideoLike,
 } from './lib/firebaseService';
-import type {NotificationItem, UserProfile, VideoItem} from './types';
+import type {ChatPartnerInfo, NotificationItem, UserProfile, VideoItem} from './types';
 
 type NavTab = 'home' | 'discover' | 'upload' | 'inbox' | 'profile' | 'admin';
 
@@ -56,6 +60,10 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifLoading, setNotifLoading] = useState(false);
   const [notifError, setNotifError] = useState('');
+
+  const [inboxTab, setInboxTab] = useState<'messages' | 'notifications'>('messages');
+  const [activeChatPartner, setActiveChatPartner] = useState<ChatPartnerInfo | null>(null);
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
 
   const [shareVideo, setShareVideo] = useState<VideoItem | null>(null);
   const [reportVideo, setReportVideo] = useState<VideoItem | null>(null);
@@ -85,23 +93,34 @@ export default function App() {
     }, 3200);
   }
 
-  // Firebase Auth listener
+  // Firebase Auth + Server Session listener
   useEffect(() => {
+    let active = true;
+    void completeGoogleRedirectSignIn().then((redirectProfile) => {
+      if (active && redirectProfile) {
+        setCurrentUser(redirectProfile);
+      }
+    });
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser && fbUser.emailVerified) {
+      if (!active) return;
+      if (fbUser) {
         try {
           const profile = await ensureUserProfile(fbUser);
-          setCurrentUser(profile);
+          if (active) setCurrentUser(profile);
         } catch (err) {
           console.error('Failed to load Firebase user profile:', err);
-          setCurrentUser(null);
+          if (active) setCurrentUser(null);
         }
       } else {
-        setCurrentUser(null);
+        const serverUser = await fetchServerSessionUser();
+        if (active) setCurrentUser(serverUser);
       }
-      setAuthReady(true);
+      if (active) setAuthReady(true);
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const loadFeed = useCallback(async (silent = false) => {
@@ -153,19 +172,60 @@ export default function App() {
     return () => unsub();
   }, [authReady, currentUser?.uid]);
 
+  // Connect real-time direct messaging WebSocket and sync unread message count
+  useEffect(() => {
+    if (!authReady || !currentUser) {
+      chatClient.disconnect();
+      setUnreadMessagesCount(0);
+      setActiveChatPartner(null);
+      return;
+    }
+
+    const syncUnreadCount = () => {
+      fetchChatThreads(currentUser.uid)
+        .then((res) => setUnreadMessagesCount(res.unreadMessagesCount))
+        .catch(() => {});
+    };
+
+    chatClient.connect(currentUser.uid);
+    syncUnreadCount();
+
+    const unsub = chatClient.subscribe((event) => {
+      if (event.type === 'message:new') {
+        if (event.message.recipient_id === currentUser.uid) {
+          syncUnreadCount();
+        }
+      } else if (event.type === 'reconnected' || event.type === 'auth:ok') {
+        syncUnreadCount();
+      }
+    });
+
+    return () => {
+      unsub();
+      chatClient.disconnect();
+    };
+  }, [authReady, currentUser?.uid]);
+
   function handleAuthSuccess(user: UserProfile) {
     setCurrentUser(user);
     showToast(`Signed in as @${user.username}`);
   }
 
   async function handleLogout() {
-    await logoutUser();
-    setCurrentUser(null);
-    setViewingUsername(null);
-    setNotifications([]);
-    setUnreadCount(0);
-    setActiveNav('home');
-    showToast('Signed out');
+    try {
+      await logoutUser();
+      chatClient.disconnect();
+      setCurrentUser(null);
+      setViewingUsername(null);
+      setNotifications([]);
+      setUnreadCount(0);
+      setUnreadMessagesCount(0);
+      setActiveChatPartner(null);
+      setActiveNav('home');
+      showToast('Signed out');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to sign out.');
+    }
   }
 
   async function handleToggleLike(video: VideoItem) {
@@ -248,11 +308,23 @@ export default function App() {
     setActiveNav('discover');
   }
 
+  function handleOpenChatWithUser(partner: ChatPartnerInfo) {
+    if (!currentUser) {
+      setAuthModalOpen(true);
+      return;
+    }
+    setActiveChatPartner(partner);
+    setInboxTab('messages');
+    setActiveNav('inbox');
+  }
+
+  const totalInboxUnread = unreadCount + unreadMessagesCount;
+
   const navItems: Array<{id: NavTab; label: string; icon: typeof Home; badge?: number}> = [
     {id: 'home', label: 'Home', icon: Home},
     {id: 'discover', label: 'Discover', icon: Compass},
     {id: 'upload', label: 'Upload', icon: Plus},
-    {id: 'inbox', label: 'Inbox', icon: Inbox, badge: unreadCount},
+    {id: 'inbox', label: 'Inbox', icon: Inbox, badge: totalInboxUnread},
     {id: 'profile', label: 'Profile', icon: UserIcon},
   ];
 
@@ -475,6 +547,7 @@ export default function App() {
             onOpenVideo={handleOpenVideoInFeed}
             onSelectUser={handleSelectUser}
             onToggleFollow={handleToggleFollow}
+            onMessageUser={handleOpenChatWithUser}
           />
         )}
 
@@ -500,6 +573,13 @@ export default function App() {
             notifications={notifications}
             loading={notifLoading}
             error={notifError}
+            activeTab={inboxTab}
+            onChangeTab={setInboxTab}
+            activeChatPartner={activeChatPartner}
+            onSelectChatPartner={setActiveChatPartner}
+            unreadMessagesCount={unreadMessagesCount}
+            onUnreadMessagesCountChange={setUnreadMessagesCount}
+            onToggleFollow={handleToggleFollow}
             onRequireAuth={() => setAuthModalOpen(true)}
             onOpenVideoId={handleOpenVideoById}
             onSelectUser={handleSelectUser}
@@ -517,6 +597,7 @@ export default function App() {
             onLogout={handleLogout}
             onOpenVideo={handleOpenVideoInFeed}
             onToggleFollow={handleToggleFollow}
+            onMessageUser={handleOpenChatWithUser}
             onOpenAdmin={() => setActiveNav('admin')}
           />
         )}

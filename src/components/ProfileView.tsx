@@ -6,6 +6,7 @@ import {
   Heart,
   Loader2,
   LogOut,
+  MessageCircle,
   Play,
   Shield,
   Trash2,
@@ -23,7 +24,7 @@ import {
   updateMyProfile,
 } from '../lib/firebaseService';
 import {formatCount, formatRelativeTime} from '../lib/format';
-import type {UserProfile, VideoItem} from '../types';
+import type {ChatPartnerInfo, UserProfile, VideoItem} from '../types';
 import {Avatar} from './Avatar';
 import {EditVideoModal} from './VideoModals';
 
@@ -37,6 +38,7 @@ interface ProfileViewProps {
   onLogout: () => void;
   onOpenVideo: (video: VideoItem) => void;
   onToggleFollow: (userId: string) => Promise<void>;
+  onMessageUser?: (partner: ChatPartnerInfo) => void;
   onOpenAdmin: () => void;
 }
 
@@ -50,6 +52,7 @@ export function ProfileView({
   onLogout,
   onOpenVideo,
   onToggleFollow,
+  onMessageUser,
   onOpenAdmin,
 }: ProfileViewProps) {
   const targetUsername = viewingUsername || currentUser?.username || null;
@@ -306,17 +309,41 @@ export function ProfileView({
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={handleFollowToggleOnProfile}
-              className={`h-11 px-6 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap ${
-                profile.is_following
-                  ? 'bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-white'
-                  : 'bg-rose-600 hover:bg-rose-700 text-white'
-              }`}
-            >
-              {profile.is_following ? 'Following' : 'Follow'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleFollowToggleOnProfile}
+                className={`h-11 px-6 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap ${
+                  profile.is_following
+                    ? 'bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-white'
+                    : 'bg-rose-600 hover:bg-rose-700 text-white'
+                }`}
+              >
+                {profile.is_following ? 'Following' : 'Follow'}
+              </button>
+              {onMessageUser && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!currentUser) {
+                      onRequireAuth();
+                      return;
+                    }
+                    onMessageUser({
+                      uid: profile.uid,
+                      username: profile.username,
+                      display_name: profile.display_name,
+                      avatar_url: profile.avatar_url,
+                      is_following: Boolean(profile.is_following),
+                    });
+                  }}
+                  className="h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  Message
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

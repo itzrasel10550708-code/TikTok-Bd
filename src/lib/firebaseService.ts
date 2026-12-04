@@ -1,8 +1,11 @@
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User as FirebaseUser,
@@ -29,8 +32,11 @@ import {
 } from 'firebase/firestore';
 import type {
   AdminStats,
+  ChatPartnerInfo,
+  ChatThreadSummary,
   CommentItem,
   CommentReply,
+  DirectMessage,
   NotificationItem,
   NotificationType,
   ReportItem,
@@ -58,6 +64,57 @@ function tsToIso(val: unknown): string {
   }
   if (typeof val === 'string') return val;
   return new Date().toISOString();
+}
+
+let hasServerSession = false;
+
+export function isServerUserUid(uid: string | undefined | null): boolean {
+  return Boolean(uid && uid.startsWith('srv_'));
+}
+
+function getAuthErrorCodeAndMsg(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as {code?: unknown}).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return `${code} ${msg}`;
+}
+
+function isEmailPasswordDisabledError(err: unknown): boolean {
+  const combined = getAuthErrorCodeAndMsg(err);
+  return (
+    combined.includes('auth/operation-not-allowed') ||
+    combined.includes('auth/admin-restricted-operation') ||
+    combined.includes('OPERATION_NOT_ALLOWED') ||
+    combined.includes('PASSWORD_LOGIN_DISABLED')
+  );
+}
+
+async function serverApiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers || {});
+  headers.set('X-Requested-With', 'TikTokBD');
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (auth.currentUser && !headers.has('Authorization')) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      headers.set('Authorization', `Bearer ${token}`);
+    } catch {
+      // Ignore if token unavailable
+    }
+  }
+  const res = await fetch(url, {
+    ...init,
+    credentials: 'include',
+    headers,
+  });
+  const payload = (await res.json().catch(() => ({}))) as T & {error?: string};
+  if (!res.ok) {
+    throw new Error(payload.error || `Request failed (HTTP ${res.status}).`);
+  }
+  return payload;
 }
 
 function sanitizeUsernameSeed(raw: string): string {
@@ -213,8 +270,9 @@ async function checkIsAdmin(uid: string, email?: string | null, emailVerified?: 
 }
 
 async function findAvailableUsername(preferred: string): Promise<string> {
+  const exactPreferred = preferred.trim().toLowerCase();
   const base = sanitizeUsernameSeed(preferred);
-  let candidate = base;
+  let candidate = /^[a-z0-9_]{3,24}$/.test(exactPreferred) ? exactPreferred : base;
   for (let i = 0; i < 8; i++) {
     try {
       const snap = await getDoc(doc(db, 'usernames', candidate));
@@ -259,6 +317,7 @@ async function createNotificationDoc(params: {
 }
 
 const inFlightProfiles = new Map<string, Promise<UserProfile>>();
+const pendingSignupMeta = new Map<string, {username: string; displayName: string}>();
 
 export async function ensureUserProfile(
   fbUser: FirebaseUser,
@@ -310,6 +369,11 @@ async function ensureUserProfileInternal(
   }
 
   // Create new profile
+  const emailKey = (fbUser.email || '').trim().toLowerCase();
+  const pendingMeta = emailKey ? pendingSignupMeta.get(emailKey) : undefined;
+  if (pendingMeta) {
+    pendingSignupMeta.delete(emailKey);
+  }
   let pendingUsername: string | null = null;
   try {
     pendingUsername = localStorage.getItem(`tiktokbd_pending_username_${uid}`);
@@ -318,6 +382,7 @@ async function ensureUserProfileInternal(
   }
   const seed =
     preferredUsername ||
+    pendingMeta?.username ||
     pendingUsername ||
     fbUser.email?.split('@')[0] ||
     fbUser.displayName ||
@@ -328,7 +393,10 @@ async function ensureUserProfileInternal(
   } catch {
     // Ignore
   }
-  const displayName = (preferredDisplayName || fbUser.displayName || username).trim().slice(0, 50) || username;
+  const displayName =
+    (preferredDisplayName || pendingMeta?.displayName || fbUser.displayName || username)
+      .trim()
+      .slice(0, 50) || username;
   const avatarUrl = (fbUser.photoURL || '').slice(0, 1000);
   const email = (fbUser.email || '').slice(0, 200);
 
@@ -386,21 +454,93 @@ async function ensureUserProfileInternal(
 
 // ==================== AUTHENTICATION ====================
 
-export async function loginWithGoogle(): Promise<UserProfile> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  return ensureUserProfile(cred.user);
+export async function fetchServerSessionUser(): Promise<UserProfile | null> {
+  try {
+    const res = await serverApiFetch<{user: UserProfile | null}>('/api/auth/me');
+    if (res.user) {
+      hasServerSession = true;
+      return res.user;
+    }
+  } catch {
+    // Ignore transient errors
+  }
+  hasServerSession = false;
+  return null;
 }
 
-export async function loginWithEmailPassword(email: string, password: string): Promise<UserProfile> {
-  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-  if (!cred.user.emailVerified) {
-    await sendEmailVerification(cred.user).catch(() => {});
-    await signOut(auth);
-    throw new Error(
-      'Please verify your email address first. A fresh verification link was sent to your inbox.'
-    );
+export async function completeGoogleRedirectSignIn(): Promise<UserProfile | null> {
+  try {
+    const cred = await getRedirectResult(auth);
+    if (cred?.user) {
+      hasServerSession = false;
+      return await ensureUserProfile(cred.user);
+    }
+  } catch (err) {
+    console.warn('Google redirect sign-in check:', err);
   }
-  return ensureUserProfile(cred.user);
+  return null;
+}
+
+export async function loginWithGoogle(): Promise<UserProfile> {
+  hasServerSession = false;
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return ensureUserProfile(cred.user);
+  } catch (err) {
+    const combined = getAuthErrorCodeAndMsg(err);
+    if (
+      combined.includes('auth/popup-blocked') ||
+      combined.includes('auth/operation-not-supported-in-this-environment') ||
+      combined.includes('auth/cancelled-popup-request')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return new Promise<UserProfile>(() => {});
+    }
+    throw err;
+  }
+}
+
+export async function loginWithEmailPassword(identifier: string, password: string): Promise<UserProfile> {
+  const cleanIdentifier = identifier.trim();
+  if (!cleanIdentifier) {
+    throw new Error('Please enter your email address or username.');
+  }
+  if (!password) {
+    throw new Error('Please enter your password.');
+  }
+
+  const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanIdentifier);
+  if (looksLikeEmail) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, cleanIdentifier, password);
+      hasServerSession = false;
+      return ensureUserProfile(cred.user);
+    } catch (err) {
+      const combined = getAuthErrorCodeAndMsg(err);
+      const shouldCheckServer =
+        isEmailPasswordDisabledError(err) ||
+        combined.includes('auth/user-not-found') ||
+        combined.includes('auth/invalid-credential');
+
+      if (!shouldCheckServer) {
+        throw err;
+      }
+
+      const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({identifier: cleanIdentifier, password}),
+      });
+      hasServerSession = true;
+      return res.user;
+    }
+  }
+
+  const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({identifier: cleanIdentifier, password}),
+  });
+  hasServerSession = true;
+  return res.user;
 }
 
 export async function registerWithEmailPassword(
@@ -409,33 +549,81 @@ export async function registerWithEmailPassword(
   displayName: string,
   password: string
 ): Promise<{needsVerification: boolean; profile?: UserProfile}> {
+  const cleanEmail = email.trim();
   const cleanUsername = username.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
   if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
     throw new Error('Username must be 3-24 characters using lowercase letters, numbers, or underscores.');
   }
-  const unameSnap = await getDoc(doc(db, 'usernames', cleanUsername));
-  if (unameSnap.exists()) {
+  if (password.length < 6) {
+    throw new Error('Password must be at least 6 characters long.');
+  }
+
+  const [unameSnap, serverCheck] = await Promise.all([
+    getDoc(doc(db, 'usernames', cleanUsername)).catch(() => null),
+    serverApiFetch<{available: boolean}>(
+      `/api/auth/check-username?username=${encodeURIComponent(cleanUsername)}`
+    ).catch(() => ({available: true})),
+  ]);
+  if (unameSnap?.exists() || !serverCheck.available) {
     throw new Error('This username is already taken.');
   }
 
-  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-  await updateProfile(cred.user, {displayName: (displayName || cleanUsername).trim().slice(0, 50)});
-  if (!cred.user.emailVerified) {
-    try {
-      localStorage.setItem(`tiktokbd_pending_username_${cred.user.uid}`, cleanUsername);
-    } catch {
-      // Ignore storage errors
+  const cleanDisplayName = (displayName || cleanUsername).trim().slice(0, 50) || cleanUsername;
+  const emailKey = cleanEmail.toLowerCase();
+  pendingSignupMeta.set(emailKey, {username: cleanUsername, displayName: cleanDisplayName});
+
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+    hasServerSession = false;
+    await updateProfile(cred.user, {displayName: cleanDisplayName}).catch(() => {});
+    const profile = await ensureUserProfile(cred.user, cleanUsername, cleanDisplayName);
+    sendEmailVerification(cred.user).catch(() => {});
+    return {needsVerification: false, profile};
+  } catch (err) {
+    pendingSignupMeta.delete(emailKey);
+    if (isEmailPasswordDisabledError(err)) {
+      const res = await serverApiFetch<{user: UserProfile}>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: cleanEmail,
+          username: cleanUsername,
+          displayName: cleanDisplayName,
+          password,
+        }),
+      });
+      hasServerSession = true;
+      return {needsVerification: false, profile: res.user};
     }
-    await sendEmailVerification(cred.user);
-    await signOut(auth);
-    return {needsVerification: true};
+    throw err;
   }
-  const profile = await ensureUserProfile(cred.user, cleanUsername, displayName);
-  return {needsVerification: false, profile};
+}
+
+export async function sendPasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter your email address first.');
+  }
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (err) {
+    if (isEmailPasswordDisabledError(err)) {
+      throw new Error(
+        'Email password reset links require Email/Password provider in Firebase Console, or you can sign in with Google.'
+      );
+    }
+    throw err;
+  }
 }
 
 export async function logoutUser(): Promise<void> {
-  await signOut(auth);
+  hasServerSession = false;
+  await Promise.all([
+    signOut(auth).catch(() => {}),
+    serverApiFetch('/api/auth/logout', {method: 'POST'}).catch(() => {}),
+  ]);
 }
 
 // ==================== USER PROFILES & FOLLOWS ====================
@@ -491,7 +679,11 @@ export async function fetchProfileByUsername(
   }
 
   if (!uid) {
-    throw new Error('Creator profile not found.');
+    const serverProfile = await serverApiFetch<{user: UserProfile; videos: VideoItem[]}>(
+      `/api/social/users/by-username/${encodeURIComponent(clean)}`
+    );
+    const hydratedServerVideos = await hydrateVideoPlaybackUrls(serverProfile.videos);
+    return {user: serverProfile.user, videos: hydratedServerVideos};
   }
 
   let userSnap;
@@ -566,8 +758,13 @@ export async function updateMyProfile(
   }
 
   if (nextUsername !== current.username) {
-    const claimSnap = await getDoc(doc(db, 'usernames', nextUsername));
-    if (claimSnap.exists()) {
+    const [claimSnap, serverCheck] = await Promise.all([
+      getDoc(doc(db, 'usernames', nextUsername)).catch(() => null),
+      serverApiFetch<{available: boolean}>(
+        `/api/auth/check-username?username=${encodeURIComponent(nextUsername)}`
+      ).catch(() => ({available: true})),
+    ]);
+    if (claimSnap?.exists() || !serverCheck.available) {
       throw new Error('This username is already taken.');
     }
   }
@@ -588,6 +785,19 @@ export async function updateMyProfile(
       contentType: avatarType,
     });
     nextAvatarUrl = uploadedAvatar.publicUrl;
+  }
+
+  if (isServerUserUid(current.uid) || !auth.currentUser) {
+    const res = await serverApiFetch<{user: UserProfile}>('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        username: nextUsername,
+        displayName: nextDisplayName,
+        bio: nextBio,
+        avatarUrl: nextAvatarUrl,
+      }),
+    });
+    return res.user;
   }
 
   const batch = writeBatch(db);
@@ -653,6 +863,13 @@ export async function toggleFollowUser(
   if (targetUserId === follower.uid) {
     throw new Error('You cannot follow yourself.');
   }
+  if (!auth.currentUser || isServerUserUid(follower.uid) || isServerUserUid(targetUserId)) {
+    return serverApiFetch<{following: boolean; followersCountDelta: number}>(
+      `/api/social/users/${encodeURIComponent(targetUserId)}/follow`,
+      {method: 'POST'}
+    );
+  }
+
   const followId = `${follower.uid}_${targetUserId}`;
   const followRef = doc(db, 'follows', followId);
   const targetUserRef = doc(db, 'users', targetUserId);
@@ -699,6 +916,13 @@ export async function fetchFollowConnections(
   type: 'followers' | 'following',
   viewerUid?: string
 ): Promise<UserProfile[]> {
+  if (isServerUserUid(userId)) {
+    const res = await serverApiFetch<{users: UserProfile[]}>(
+      `/api/social/users/${encodeURIComponent(userId)}/connections?type=${type}`
+    );
+    return res.users;
+  }
+
   const field = type === 'followers' ? 'followingId' : 'followerId';
   let snap;
   try {
@@ -806,11 +1030,9 @@ export async function uploadVideoToFirebase(
   onProgress: (info: VideoUploadProgress) => void,
   onTaskCreated?: (cancel: () => void) => void
 ): Promise<VideoItem> {
-  if (!auth.currentUser || auth.currentUser.uid !== user.uid) {
+  const isFirebaseSession = Boolean(auth.currentUser && auth.currentUser.uid === user.uid);
+  if (!isFirebaseSession && !(hasServerSession && isServerUserUid(user.uid))) {
     throw new Error('You must be signed in before uploading a video.');
-  }
-  if (!auth.currentUser.emailVerified) {
-    throw new Error('Your email must be verified before uploading.');
   }
   if (file.size <= 0) {
     throw new Error('Selected video file is empty (0 bytes).');
@@ -831,7 +1053,7 @@ export async function uploadVideoToFirebase(
   });
 
   const videoDocRef = doc(collection(db, 'videos'));
-  const videoId = videoDocRef.id;
+  const videoId = isFirebaseSession ? videoDocRef.id : `vid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-60) || 'video.mp4';
   const contentType = resolveVideoContentType(file);
 
@@ -884,8 +1106,32 @@ export async function uploadVideoToFirebase(
     percent: 97,
     bytesTransferred: file.size,
     totalBytes: file.size,
-    stage: 'Saving video record to Cloud Firestore...',
+    stage: isFirebaseSession ? 'Saving video record to Cloud Firestore...' : 'Publishing video...',
   });
+
+  const tagList = normalizeHashtagsArray(metadata.hashtags);
+
+  if (!isFirebaseSession) {
+    const res = await serverApiFetch<{video: VideoItem}>('/api/social/videos', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: videoId,
+        title: cleanTitle,
+        description: metadata.description.trim().slice(0, 400),
+        hashtags: tagList,
+        videoUrl: uploadedVideo.publicUrl,
+        storagePath: uploadedVideo.path,
+        thumbnailUrl,
+      }),
+    });
+    onProgress({
+      percent: 100,
+      bytesTransferred: file.size,
+      totalBytes: file.size,
+      stage: 'Upload complete',
+    });
+    return res.video;
+  }
 
   // Check moderation setting
   let initialStatus: 'approved' | 'pending' = 'approved';
@@ -898,7 +1144,6 @@ export async function uploadVideoToFirebase(
     // Default approved
   }
 
-  const tagList = normalizeHashtagsArray(metadata.hashtags);
   const batch = writeBatch(db);
   batch.set(videoDocRef, {
     userId: user.uid,
@@ -951,6 +1196,46 @@ export async function uploadVideoToFirebase(
   return mapVideoDoc(videoId, createdSnap.data() || {}, new Set(), new Set());
 }
 
+interface ServerFeedPayload {
+  videos: VideoItem[];
+  overlays: {
+    extraLikes: Record<string, number>;
+    extraComments: Record<string, number>;
+    extraStats: Record<string, {views: number; shares: number}>;
+    likedVideoIds: string[];
+    followingUserIds: string[];
+  };
+}
+
+function applyServerFeedOverlays(
+  firestoreVideos: VideoItem[],
+  serverData: ServerFeedPayload | null
+): VideoItem[] {
+  if (!serverData) return firestoreVideos;
+  const likedOverlay = new Set(serverData.overlays?.likedVideoIds || []);
+  const followOverlay = new Set(serverData.overlays?.followingUserIds || []);
+
+  const adjustedFirestore = firestoreVideos.map((v) => ({
+    ...v,
+    likes_count: v.likes_count + (serverData.overlays?.extraLikes?.[v.id] || 0),
+    comments_count: v.comments_count + (serverData.overlays?.extraComments?.[v.id] || 0),
+    views_count: v.views_count + (serverData.overlays?.extraStats?.[v.id]?.views || 0),
+    shares_count: v.shares_count + (serverData.overlays?.extraStats?.[v.id]?.shares || 0),
+    is_liked: v.is_liked || likedOverlay.has(v.id),
+    is_following_creator: v.is_following_creator || followOverlay.has(v.user_id),
+  }));
+
+  const seen = new Set(adjustedFirestore.map((v) => v.id));
+  const merged = [...adjustedFirestore];
+  for (const sv of serverData.videos || []) {
+    if (!seen.has(sv.id)) {
+      merged.push(sv);
+      seen.add(sv.id);
+    }
+  }
+  return merged.sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
+
 export async function fetchFeedVideos(
   tab: 'foryou' | 'following',
   viewerUid?: string
@@ -959,16 +1244,20 @@ export async function fetchFeedVideos(
     return [];
   }
 
-  let snap;
-  try {
-    snap = await getDocs(
-      query(collection(db, 'videos'), where('status', '==', 'approved'), limit(60))
-    );
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'videos');
-  }
+  const [snap, serverData] = await Promise.all([
+    getDocs(query(collection(db, 'videos'), where('status', '==', 'approved'), limit(60))).catch(
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'videos');
+      }
+    ),
+    serverApiFetch<ServerFeedPayload>('/api/social/feed').catch(() => null),
+  ]);
 
   const {followingSet} = await getViewerContext(viewerUid);
+  for (const fid of serverData?.overlays?.followingUserIds || []) {
+    followingSet.add(fid);
+  }
+
   let docs = snap.docs
     .map((d) => ({id: d.id, data: d.data()}))
     .sort((a, b) => tsToIso(b.data.createdAt).localeCompare(tsToIso(a.data.createdAt)));
@@ -981,25 +1270,39 @@ export async function fetchFeedVideos(
     docs.map((d) => d.id),
     viewerUid
   );
-  const mapped = docs.map((d) => mapVideoDoc(d.id, d.data, likedSet, followingSet));
-  return hydrateVideoPlaybackUrls(mapped, tab === 'foryou');
+  const mappedFirestore = docs.map((d) => mapVideoDoc(d.id, d.data, likedSet, followingSet));
+
+  const filteredServerData =
+    serverData && tab === 'following'
+      ? {
+          ...serverData,
+          videos: serverData.videos.filter((sv) => followingSet.has(sv.user_id)),
+        }
+      : serverData;
+
+  const merged = applyServerFeedOverlays(mappedFirestore, filteredServerData);
+  return hydrateVideoPlaybackUrls(merged, tab === 'foryou');
 }
 
 export async function fetchVideoById(videoId: string, viewerUid?: string): Promise<VideoItem> {
-  let snap;
   try {
-    snap = await getDoc(doc(db, 'videos', videoId));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `videos/${videoId}`);
+    const snap = await getDoc(doc(db, 'videos', videoId));
+    if (snap.exists()) {
+      const {followingSet} = await getViewerContext(viewerUid);
+      const likedSet = await getLikedVideoIdSet([videoId], viewerUid);
+      const [hydrated] = await hydrateVideoPlaybackUrls([
+        mapVideoDoc(snap.id, snap.data(), likedSet, followingSet),
+      ]);
+      return hydrated;
+    }
+  } catch {
+    // Try server-stored video fallback
   }
-  if (!snap.exists()) {
-    throw new Error('Video not found.');
-  }
-  const {followingSet} = await getViewerContext(viewerUid);
-  const likedSet = await getLikedVideoIdSet([videoId], viewerUid);
-  const [hydrated] = await hydrateVideoPlaybackUrls([
-    mapVideoDoc(snap.id, snap.data(), likedSet, followingSet),
-  ]);
+
+  const serverRes = await serverApiFetch<{video: VideoItem}>(
+    `/api/social/videos/${encodeURIComponent(videoId)}`
+  );
+  const [hydrated] = await hydrateVideoPlaybackUrls([serverRes.video]);
   return hydrated;
 }
 
@@ -1009,11 +1312,25 @@ export async function editOwnVideo(
 ): Promise<void> {
   const cleanTitle = updates.title.trim().slice(0, 100);
   if (!cleanTitle) throw new Error('Title cannot be empty.');
+  const tagList = normalizeHashtagsArray(updates.hashtags);
+
+  if (!auth.currentUser || videoId.startsWith('vid_')) {
+    await serverApiFetch(`/api/social/videos/${encodeURIComponent(videoId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        title: cleanTitle,
+        description: updates.description.trim().slice(0, 400),
+        hashtags: tagList,
+      }),
+    });
+    return;
+  }
+
   try {
     await updateDoc(doc(db, 'videos', videoId), {
       title: cleanTitle,
       description: updates.description.trim().slice(0, 400),
-      hashtags: normalizeHashtagsArray(updates.hashtags),
+      hashtags: tagList,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1022,16 +1339,22 @@ export async function editOwnVideo(
 }
 
 export async function deleteOwnVideo(video: Pick<VideoItem, 'id' | 'storage_path' | 'user_id'>): Promise<void> {
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'videos', video.id));
-  batch.update(doc(db, 'users', video.user_id), {
-    videosCount: increment(-1),
-    updatedAt: serverTimestamp(),
-  });
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `videos/${video.id}`);
+  if (!auth.currentUser || isServerUserUid(video.user_id) || video.id.startsWith('vid_')) {
+    await serverApiFetch(`/api/social/videos/${encodeURIComponent(video.id)}`, {
+      method: 'DELETE',
+    });
+  } else {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'videos', video.id));
+    batch.update(doc(db, 'users', video.user_id), {
+      videosCount: increment(-1),
+      updatedAt: serverTimestamp(),
+    });
+    try {
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `videos/${video.id}`);
+    }
   }
 
   if (video.storage_path) {
@@ -1047,6 +1370,18 @@ export async function toggleVideoLike(
   video: VideoItem,
   viewer: UserProfile
 ): Promise<{liked: boolean; likesCount: number}> {
+  if (!auth.currentUser || isServerUserUid(viewer.uid) || isServerUserUid(video.user_id) || video.id.startsWith('vid_')) {
+    const res = await serverApiFetch<{liked: boolean; serverLikesCount: number}>(
+      `/api/social/videos/${encodeURIComponent(video.id)}/like`,
+      {method: 'POST'}
+    );
+    const delta = res.liked ? (video.is_liked ? 0 : 1) : video.is_liked ? -1 : 0;
+    return {
+      liked: res.liked,
+      likesCount: Math.max(0, video.likes_count + delta),
+    };
+  }
+
   const likeRef = doc(db, 'videos', video.id, 'likes', viewer.uid);
   const videoRef = doc(db, 'videos', video.id);
   const snap = await getDoc(likeRef);
@@ -1091,7 +1426,14 @@ export async function toggleVideoLike(
 }
 
 export async function recordVideoView(videoId: string, viewerUid?: string): Promise<void> {
-  if (!viewerUid || !auth.currentUser?.emailVerified) return;
+  if (!viewerUid) return;
+  if (!auth.currentUser || isServerUserUid(viewerUid) || videoId.startsWith('vid_')) {
+    await serverApiFetch(`/api/social/videos/${encodeURIComponent(videoId)}/view`, {
+      method: 'POST',
+    }).catch(() => {});
+    return;
+  }
+
   const batch = writeBatch(db);
   batch.update(doc(db, 'videos', videoId), {
     viewsCount: increment(1),
@@ -1110,7 +1452,14 @@ export async function recordVideoView(videoId: string, viewerUid?: string): Prom
 }
 
 export async function recordVideoShare(videoId: string, viewerUid?: string): Promise<void> {
-  if (!viewerUid || !auth.currentUser?.emailVerified) return;
+  if (!viewerUid) return;
+  if (!auth.currentUser || isServerUserUid(viewerUid) || videoId.startsWith('vid_')) {
+    await serverApiFetch(`/api/social/videos/${encodeURIComponent(videoId)}/share`, {
+      method: 'POST',
+    }).catch(() => {});
+    return;
+  }
+
   try {
     await updateDoc(doc(db, 'videos', videoId), {
       sharesCount: increment(1),
@@ -1124,29 +1473,33 @@ export async function recordVideoShare(videoId: string, viewerUid?: string): Pro
 // ==================== COMMENTS & REPLIES ====================
 
 export async function fetchVideoComments(videoId: string): Promise<CommentItem[]> {
-  let snap;
-  try {
-    snap = await getDocs(collection(db, 'videos', videoId, 'comments'));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, `videos/${videoId}/comments`);
-  }
+  const [fsSnap, serverRes] = await Promise.all([
+    getDocs(collection(db, 'videos', videoId, 'comments')).catch(() => null),
+    serverApiFetch<{comments: CommentReply[]}>(
+      `/api/social/videos/${encodeURIComponent(videoId)}/comments`
+    ).catch(() => ({comments: []})),
+  ]);
 
-  const flat: CommentReply[] = snap.docs
-    .map((d) => {
-      const data = d.data();
-      return {
-        id: d.id,
-        video_id: String(data.videoId || videoId),
-        user_id: String(data.userId || ''),
-        parent_id: data.parentId ? String(data.parentId) : null,
-        content: String(data.content || ''),
-        created_at: tsToIso(data.createdAt),
-        username: String(data.username || 'user'),
-        display_name: String(data.displayName || 'User'),
-        avatar_url: String(data.avatarUrl || ''),
-      };
-    })
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const fsComments: CommentReply[] = fsSnap
+    ? fsSnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          video_id: String(data.videoId || videoId),
+          user_id: String(data.userId || ''),
+          parent_id: data.parentId ? String(data.parentId) : null,
+          content: String(data.content || ''),
+          created_at: tsToIso(data.createdAt),
+          username: String(data.username || 'user'),
+          display_name: String(data.displayName || 'User'),
+          avatar_url: String(data.avatarUrl || ''),
+        };
+      })
+    : [];
+
+  const flat: CommentReply[] = [...fsComments, ...(serverRes.comments || [])].sort((a, b) =>
+    a.created_at.localeCompare(b.created_at)
+  );
 
   const map = new Map<string, CommentItem>();
   const topLevel: CommentItem[] = [];
@@ -1180,6 +1533,28 @@ export async function postVideoComment(
 ): Promise<void> {
   const clean = content.trim().slice(0, 500);
   if (!clean) throw new Error('Comment cannot be empty.');
+
+  const useServer =
+    !auth.currentUser ||
+    isServerUserUid(user.uid) ||
+    isServerUserUid(video.user_id) ||
+    video.id.startsWith('vid_') ||
+    Boolean(parentComment?.id?.startsWith('cmt_'));
+
+  if (useServer) {
+    await serverApiFetch(`/api/social/videos/${encodeURIComponent(video.id)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({
+        content: clean,
+        parentId: parentComment?.id ?? null,
+        parentUserId: parentComment?.userId ?? null,
+        actorUsername: user.username,
+        actorDisplayName: user.display_name,
+        actorAvatarUrl: user.avatar_url,
+      }),
+    });
+    return;
+  }
 
   const commentRef = doc(collection(db, 'videos', video.id, 'comments'));
   const batch = writeBatch(db);
@@ -1225,6 +1600,14 @@ export async function postVideoComment(
 }
 
 export async function deleteVideoComment(videoId: string, commentId: string): Promise<void> {
+  if (!auth.currentUser || commentId.startsWith('cmt_') || videoId.startsWith('vid_')) {
+    await serverApiFetch(
+      `/api/social/videos/${encodeURIComponent(videoId)}/comments/${encodeURIComponent(commentId)}`,
+      {method: 'DELETE'}
+    );
+    return;
+  }
+
   const batch = writeBatch(db);
   batch.delete(doc(db, 'videos', videoId, 'comments', commentId));
   batch.update(doc(db, 'videos', videoId), {
@@ -1248,30 +1631,45 @@ export async function fetchDiscoverAndSearch(
   creators: UserProfile[];
   hashtags: {tag: string; count: number}[];
 }> {
-  let videoSnap;
-  let userSnap;
-  try {
-    [videoSnap, userSnap] = await Promise.all([
+  const [fsResults, serverFeed, serverUsersRes] = await Promise.all([
+    Promise.all([
       getDocs(query(collection(db, 'videos'), where('status', '==', 'approved'), limit(60))),
       getDocs(query(collection(db, 'users'), where('isBanned', '==', false), limit(40))),
-    ]);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'discover');
+    ]).catch((err) => {
+      handleFirestoreError(err, OperationType.LIST, 'discover');
+    }),
+    serverApiFetch<ServerFeedPayload>('/api/social/feed').catch(() => null),
+    serverApiFetch<{users: UserProfile[]}>('/api/social/users').catch(() => ({users: []})),
+  ]);
+
+  const [videoSnap, userSnap] = fsResults;
+  const {followingSet} = await getViewerContext(viewerUid);
+  for (const fid of serverFeed?.overlays?.followingUserIds || []) {
+    followingSet.add(fid);
   }
 
-  const {followingSet} = await getViewerContext(viewerUid);
   const likedSet = await getLikedVideoIdSet(
     videoSnap.docs.map((d) => d.id),
     viewerUid
   );
 
-  let videos = videoSnap.docs
-    .map((d) => mapVideoDoc(d.id, d.data(), likedSet, followingSet))
-    .sort((a, b) => b.views_count + b.likes_count * 5 - (a.views_count + a.likes_count * 5));
+  const fsVideos = videoSnap.docs.map((d) => mapVideoDoc(d.id, d.data(), likedSet, followingSet));
+  let videos = applyServerFeedOverlays(fsVideos, serverFeed).sort(
+    (a, b) => b.views_count + b.likes_count * 5 - (a.views_count + a.likes_count * 5)
+  );
 
-  let creators = userSnap.docs
-    .map((d) => mapUserDoc(d.id, d.data(), 'user', undefined, followingSet.has(d.id)))
-    .sort((a, b) => b.followers_count - a.followers_count);
+  const fsCreators = userSnap.docs.map((d) =>
+    mapUserDoc(d.id, d.data(), 'user', undefined, followingSet.has(d.id))
+  );
+  const seenCreators = new Set(fsCreators.map((c) => c.uid));
+  const combinedCreators = [...fsCreators];
+  for (const sc of serverUsersRes.users || []) {
+    if (!seenCreators.has(sc.uid)) {
+      combinedCreators.push(sc);
+      seenCreators.add(sc.uid);
+    }
+  }
+  let creators = combinedCreators.sort((a, b) => b.followers_count - a.followers_count);
 
   const tagCounts = new Map<string, number>();
   for (const v of videos) {
@@ -1307,6 +1705,30 @@ export async function fetchDiscoverAndSearch(
 }
 
 export async function fetchWatchHistory(uid: string): Promise<VideoItem[]> {
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    const res = await serverApiFetch<{
+      entries: Array<{video_id: string; watched_at: string}>;
+      serverVideos: VideoItem[];
+    }>('/api/social/history');
+    const serverById = new Map(res.serverVideos.map((v) => [v.id, v]));
+    const items = await Promise.all(
+      res.entries.map(async (entry) => {
+        const srv = serverById.get(entry.video_id);
+        if (srv) return srv;
+        try {
+          const vSnap = await getDoc(doc(db, 'videos', entry.video_id));
+          if (!vSnap.exists() || vSnap.data().status !== 'approved') return null;
+          const vid = mapVideoDoc(vSnap.id, vSnap.data(), new Set(), new Set());
+          vid.watched_at = entry.watched_at;
+          return vid;
+        } catch {
+          return null;
+        }
+      })
+    );
+    return hydrateVideoPlaybackUrls(items.filter((v): v is VideoItem => v !== null));
+  }
+
   let snap;
   try {
     snap = await getDocs(collection(db, 'users', uid, 'watchHistory'));
@@ -1342,6 +1764,10 @@ export async function fetchWatchHistory(uid: string): Promise<VideoItem[]> {
 }
 
 export async function clearWatchHistory(uid: string): Promise<void> {
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    await serverApiFetch('/api/social/history', {method: 'DELETE'});
+    return;
+  }
   const snap = await getDocs(collection(db, 'users', uid, 'watchHistory'));
   if (snap.empty) return;
   const batch = writeBatch(db);
@@ -1354,6 +1780,27 @@ export async function clearWatchHistory(uid: string): Promise<void> {
 }
 
 export async function fetchLikedVideos(uid: string): Promise<VideoItem[]> {
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    const res = await serverApiFetch<{likedVideoIds: string[]; serverVideos: VideoItem[]}>(
+      '/api/social/liked'
+    );
+    const serverById = new Map(res.serverVideos.map((v) => [v.id, v]));
+    const items = await Promise.all(
+      res.likedVideoIds.map(async (vid) => {
+        const srv = serverById.get(vid);
+        if (srv) return srv;
+        try {
+          const vSnap = await getDoc(doc(db, 'videos', vid));
+          if (!vSnap.exists() || vSnap.data().status !== 'approved') return null;
+          return mapVideoDoc(vSnap.id, vSnap.data(), new Set(res.likedVideoIds), new Set());
+        } catch {
+          return null;
+        }
+      })
+    );
+    return hydrateVideoPlaybackUrls(items.filter((v): v is VideoItem => v !== null));
+  }
+
   const {followingSet} = await getViewerContext(uid);
 
   try {
@@ -1398,6 +1845,30 @@ export function subscribeNotifications(
   onData: (items: NotificationItem[], unreadCount: number) => void,
   onError: (err: Error) => void
 ): Unsubscribe {
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    let active = true;
+    const load = async () => {
+      try {
+        const res = await serverApiFetch<{items: NotificationItem[]; unreadCount: number}>(
+          '/api/social/notifications'
+        );
+        if (active) onData(res.items, res.unreadCount);
+      } catch (err) {
+        if (active) {
+          onError(err instanceof Error ? err : new Error('Failed to load notifications.'));
+        }
+      }
+    };
+    void load();
+    const timer = setInterval(() => {
+      void load();
+    }, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }
+
   const q = query(collection(db, 'users', uid, 'notifications'), limit(60));
   return onSnapshot(
     q,
@@ -1436,6 +1907,12 @@ export function subscribeNotifications(
 }
 
 export async function markNotificationRead(uid: string, notifId: string): Promise<void> {
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    await serverApiFetch(`/api/social/notifications/${encodeURIComponent(notifId)}/read`, {
+      method: 'POST',
+    });
+    return;
+  }
   try {
     await updateDoc(doc(db, 'users', uid, 'notifications', notifId), {isRead: true});
   } catch (err) {
@@ -1445,6 +1922,10 @@ export async function markNotificationRead(uid: string, notifId: string): Promis
 
 export async function markAllNotificationsRead(uid: string, unreadIds: string[]): Promise<void> {
   if (unreadIds.length === 0) return;
+  if (!auth.currentUser || isServerUserUid(uid)) {
+    await serverApiFetch('/api/social/notifications/read-all', {method: 'POST'});
+    return;
+  }
   const batch = writeBatch(db);
   for (const id of unreadIds) {
     batch.update(doc(db, 'users', uid, 'notifications', id), {isRead: true});
@@ -1464,6 +1945,22 @@ export async function submitVideoReport(
   reason: string,
   details: string
 ): Promise<void> {
+  if (!auth.currentUser || isServerUserUid(reporter.uid) || video.id.startsWith('vid_')) {
+    await serverApiFetch('/api/social/reports', {
+      method: 'POST',
+      body: JSON.stringify({
+        videoId: video.id,
+        videoTitle: video.title,
+        videoUrl: video.video_url,
+        videoThumbnailUrl: video.thumbnail_url,
+        creatorUsername: video.creator_username,
+        reason,
+        details,
+      }),
+    });
+    return;
+  }
+
   const reportRef = doc(collection(db, 'reports'));
   try {
     await setDoc(reportRef, {
@@ -1665,4 +2162,59 @@ export async function toggleUserBanByAdmin(userId: string, ban: boolean): Promis
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
   }
+}
+
+// ==================== DIRECT MESSAGING (FOLLOW-GATED CHAT) ====================
+
+export async function fetchFollowedUserIds(viewerUid?: string): Promise<string[]> {
+  if (!viewerUid) return [];
+  const {followingSet} = await getViewerContext(viewerUid);
+  return [...followingSet];
+}
+
+export async function fetchChatThreads(viewerUid?: string): Promise<{
+  threads: ChatThreadSummary[];
+  followingPartners: ChatPartnerInfo[];
+  unreadMessagesCount: number;
+}> {
+  const followedIds = await fetchFollowedUserIds(viewerUid);
+  const queryStr =
+    followedIds.length > 0 ? `?followingIds=${encodeURIComponent(followedIds.join(','))}` : '';
+  return serverApiFetch<{
+    threads: ChatThreadSummary[];
+    followingPartners: ChatPartnerInfo[];
+    unreadMessagesCount: number;
+  }>(`/api/social/messages/threads${queryStr}`);
+}
+
+export async function fetchChatMessages(partnerUid: string): Promise<{
+  partner: ChatPartnerInfo;
+  canMessage: boolean;
+  messages: DirectMessage[];
+}> {
+  return serverApiFetch<{
+    partner: ChatPartnerInfo;
+    canMessage: boolean;
+    messages: DirectMessage[];
+  }>(`/api/social/messages/${encodeURIComponent(partnerUid)}`);
+}
+
+export async function sendDirectMessage(
+  partnerUid: string,
+  content: string
+): Promise<DirectMessage> {
+  const res = await serverApiFetch<{message: DirectMessage}>(
+    `/api/social/messages/${encodeURIComponent(partnerUid)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({content}),
+    }
+  );
+  return res.message;
+}
+
+export async function markChatThreadRead(partnerUid: string): Promise<void> {
+  await serverApiFetch(`/api/social/messages/${encodeURIComponent(partnerUid)}/read`, {
+    method: 'POST',
+  });
 }

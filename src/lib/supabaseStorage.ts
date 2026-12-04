@@ -33,14 +33,9 @@ export async function checkSupabaseStorageStatus(): Promise<SupabaseStorageStatu
   return (await res.json()) as SupabaseStorageStatus;
 }
 
-async function getVerifiedIdToken(): Promise<string> {
+async function getOptionalFirebaseIdToken(): Promise<string | null> {
   const user = auth.currentUser;
-  if (!user) {
-    throw new Error('You must be signed in before uploading media.');
-  }
-  if (!user.emailVerified) {
-    throw new Error('Please verify your email address before uploading media.');
-  }
+  if (!user) return null;
   return user.getIdToken();
 }
 
@@ -53,14 +48,19 @@ export async function uploadFileToSupabase(params: {
   onProgress?: (progress: SupabaseUploadProgress) => void;
   onCancelReady?: (cancel: () => void) => void;
 }): Promise<{bucket: 'videos' | 'images'; path: string; publicUrl: string}> {
-  const idToken = await getVerifiedIdToken();
+  const idToken = await getOptionalFirebaseIdToken();
+  const signHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'TikTokBD',
+  };
+  if (idToken) {
+    signHeaders.Authorization = `Bearer ${idToken}`;
+  }
 
   const signRes = await fetch('/api/storage/sign-upload', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'include',
+    headers: signHeaders,
     body: JSON.stringify({
       kind: params.kind,
       fileName: params.fileName,
@@ -94,7 +94,11 @@ export async function uploadFileToSupabase(params: {
       (resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/storage/upload', true);
-        xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('X-Requested-With', 'TikTokBD');
+        if (idToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+        }
 
         params.onCancelReady?.(() => {
           xhr.abort();
@@ -235,15 +239,18 @@ export async function deleteFromSupabaseStorage(
   bucket: 'videos' | 'images',
   objectPath: string
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user) return;
-  const idToken = await user.getIdToken();
+  const idToken = await getOptionalFirebaseIdToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'TikTokBD',
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
   await fetch('/api/storage/object', {
     method: 'DELETE',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
+    credentials: 'include',
+    headers,
     body: JSON.stringify({bucket, path: objectPath}),
   });
 }

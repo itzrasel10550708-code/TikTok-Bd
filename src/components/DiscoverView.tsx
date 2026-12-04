@@ -1,8 +1,8 @@
-import {Heart, Loader2, Play, Search, X} from 'lucide-react';
+import {Heart, Loader2, MessageCircle, Play, Search, X} from 'lucide-react';
 import {useEffect, useState} from 'react';
 import {fetchDiscoverAndSearch} from '../lib/firebaseService';
 import {formatCount} from '../lib/format';
-import type {UserProfile, VideoItem} from '../types';
+import type {ChatPartnerInfo, UserProfile, VideoItem} from '../types';
 import {Avatar} from './Avatar';
 
 interface DiscoverViewProps {
@@ -11,6 +11,7 @@ interface DiscoverViewProps {
   onOpenVideo: (video: VideoItem) => void;
   onSelectUser: (username: string) => void;
   onToggleFollow: (userId: string) => Promise<void>;
+  onMessageUser?: (partner: ChatPartnerInfo) => void;
 }
 
 export function DiscoverView({
@@ -19,6 +20,7 @@ export function DiscoverView({
   onOpenVideo,
   onSelectUser,
   onToggleFollow,
+  onMessageUser,
 }: DiscoverViewProps) {
   const [query, setQuery] = useState(initialTag);
   const [activeTag, setActiveTag] = useState(initialTag);
@@ -201,17 +203,38 @@ export function DiscoverView({
                         </div>
                       </button>
                       {!isMe && (
-                        <button
-                          type="button"
-                          onClick={() => handleFollowClick(creator.uid)}
-                          className={`px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                            creator.is_following
-                              ? 'bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
-                              : 'bg-rose-600 hover:bg-rose-700 text-white'
-                          }`}
-                        >
-                          {creator.is_following ? 'Following' : 'Follow'}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {creator.is_following && onMessageUser && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onMessageUser({
+                                  uid: creator.uid,
+                                  username: creator.username,
+                                  display_name: creator.display_name,
+                                  avatar_url: creator.avatar_url,
+                                  is_following: true,
+                                })
+                              }
+                              aria-label={`Message @${creator.username}`}
+                              title="Send message"
+                              className="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition-colors"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleFollowClick(creator.uid)}
+                            className={`px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                              creator.is_following
+                                ? 'bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                                : 'bg-rose-600 hover:bg-rose-700 text-white'
+                            }`}
+                          >
+                            {creator.is_following ? 'Following' : 'Follow'}
+                          </button>
+                        </div>
                       )}
                     </div>
                   );

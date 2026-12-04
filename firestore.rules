@@ -243,7 +243,7 @@ service cloud.firestore {
       allow get: if isValidId(userId);
       allow list: if resource.data.isBanned == false || isAdmin();
 
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(userId) &&
         isOwner(userId) &&
         isValidUserPublic(incoming(), userId) &&
@@ -255,7 +255,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidUserPublic(incoming(), userId) &&
         incoming().uid == existing().uid &&
@@ -291,9 +291,9 @@ service cloud.firestore {
       match /private/{docId} {
         allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
         allow list: if false;
-        allow create: if isVerified() && isValidId(userId) && docId == 'info' && isOwner(userId) &&
+        allow create: if isSignedIn() && isValidId(userId) && docId == 'info' && isOwner(userId) &&
           isValidUserPrivate(incoming(), userId) && incoming().updatedAt == request.time;
-        allow update: if isVerified() && isValidId(userId) && docId == 'info' && isOwner(userId) &&
+        allow update: if isSignedIn() && isValidId(userId) && docId == 'info' && isOwner(userId) &&
           isValidUserPrivate(incoming(), userId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']) &&
           incoming().updatedAt == request.time;
@@ -305,7 +305,7 @@ service cloud.firestore {
         allow get: if isValidId(userId) && isValidId(notifId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId);
 
-        allow create: if isVerified() &&
+        allow create: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(notifId) &&
           isValidNotification(incoming(), userId) &&
@@ -317,14 +317,14 @@ service cloud.firestore {
             isAdmin()
           );
 
-        allow update: if isVerified() &&
+        allow update: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(notifId) &&
           isOwner(userId) &&
           isValidNotification(incoming(), userId) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
 
-        allow delete: if isVerified() && isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isAdmin());
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notifId) && (isOwner(userId) || isAdmin());
       }
 
       // User watch history subcollection
@@ -332,7 +332,7 @@ service cloud.firestore {
         allow get: if isValidId(userId) && isValidId(videoId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId);
 
-        allow create, update: if isVerified() &&
+        allow create, update: if isSignedIn() &&
           isValidId(userId) &&
           isValidId(videoId) &&
           isOwner(userId) &&
@@ -340,18 +340,18 @@ service cloud.firestore {
           incoming().watchedAt == request.time &&
           exists(/databases/$(database)/documents/videos/$(videoId));
 
-        allow delete: if isVerified() && isValidId(userId) && isValidId(videoId) && isOwner(userId);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(videoId) && isOwner(userId);
       }
     }
 
     match /usernames/{username} {
       allow get: if isValidUsername(username);
       allow list: if false;
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidUsernameClaim(incoming(), username) &&
         incoming().uid == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow delete: if isVerified() && isValidUsername(username) && existing().uid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidUsername(username) && existing().uid == request.auth.uid;
     }
 
     match /admins/{userId} {
@@ -377,7 +377,7 @@ service cloud.firestore {
         (isSignedIn() && resource.data.userId == request.auth.uid) ||
         isAdmin();
 
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(videoId) &&
         isValidVideo(incoming()) &&
         incoming().userId == request.auth.uid &&
@@ -391,7 +391,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid));
 
-      allow update: if isVerified() &&
+      allow update: if isSignedIn() &&
         isValidId(videoId) &&
         isValidVideo(incoming()) &&
         incoming().userId == existing().userId &&
@@ -433,13 +433,13 @@ service cloud.firestore {
             incoming().status == 'flagged')
         );
 
-      allow delete: if isVerified() && isValidId(videoId) && (isOwner(existing().userId) || isAdmin());
+      allow delete: if isSignedIn() && isValidId(videoId) && (isOwner(existing().userId) || isAdmin());
 
       match /likes/{userId} {
         allow get: if isValidId(videoId) && isValidId(userId) && isSignedIn();
         allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
 
-        allow create: if isVerified() &&
+        allow create: if isSignedIn() &&
           isValidId(videoId) &&
           isValidId(userId) &&
           isOwner(userId) &&
@@ -449,7 +449,7 @@ service cloud.firestore {
           getAfter(/databases/$(database)/documents/videos/$(videoId)).data.likesCount ==
             get(/databases/$(database)/documents/videos/$(videoId)).data.likesCount + 1;
 
-        allow delete: if isVerified() &&
+        allow delete: if isSignedIn() &&
           isValidId(videoId) &&
           isValidId(userId) &&
           isOwner(userId) &&
@@ -461,7 +461,7 @@ service cloud.firestore {
         allow get: if isValidId(videoId) && isValidId(commentId);
         allow list: if isValidId(videoId);
 
-        allow create: if isVerified() &&
+        allow create: if isSignedIn() &&
           isValidId(videoId) &&
           isValidId(commentId) &&
           isValidVideoComment(incoming(), videoId) &&
@@ -469,7 +469,7 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/videos/$(videoId));
 
-        allow delete: if isVerified() &&
+        allow delete: if isSignedIn() &&
           isValidId(videoId) &&
           isValidId(commentId) && (
             isOwner(existing().userId) ||
@@ -488,14 +488,14 @@ service cloud.firestore {
       allow get: if isValidId(followId);
       allow list: if isSignedIn() || resource.data.followerId is string || resource.data.followingId is string;
 
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(followId) &&
         isValidFollow(incoming(), followId) &&
         incoming().followerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         exists(/databases/$(database)/documents/users/$(incoming().followingId));
 
-      allow delete: if isVerified() &&
+      allow delete: if isSignedIn() &&
         isValidId(followId) &&
         existing().followerId == request.auth.uid;
     }
@@ -504,7 +504,7 @@ service cloud.firestore {
       allow get: if isValidId(reportId) && (isAdmin() || (isSignedIn() && existing().reporterId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.reporterId == request.auth.uid);
 
-      allow create: if isVerified() &&
+      allow create: if isSignedIn() &&
         isValidId(reportId) &&
         isValidReport(incoming()) &&
         incoming().reporterId == request.auth.uid &&
