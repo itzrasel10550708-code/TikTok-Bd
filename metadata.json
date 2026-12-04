@@ -1,0 +1,6 @@
+{
+  "name": "TikTok BD",
+  "description": "Short-video social media platform for creators in Bangladesh with vertical swipe feed, uploads, comments, notifications, watch history, and moderation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
