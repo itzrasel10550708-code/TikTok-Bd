@@ -16,6 +16,8 @@ import {AuthModal} from './components/AuthModal';
 import {Avatar} from './components/Avatar';
 import {DiscoverView} from './components/DiscoverView';
 import {InboxView} from './components/InboxView';
+import {OfflineIndicator} from './components/OfflineIndicator';
+import {PWAInstallButton} from './components/PWAInstallButton';
 import {ProfileView} from './components/ProfileView';
 import {UploadView} from './components/UploadView';
 import {VideoFeed} from './components/VideoFeed';
@@ -422,6 +424,8 @@ export default function App() {
         </div>
 
         <div className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+          <PWAInstallButton variant="sidebar" onToast={showToast} />
+
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
@@ -473,12 +477,14 @@ export default function App() {
           TikTok BD
         </button>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
+          <PWAInstallButton variant="topbar" onToast={showToast} />
+
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
             aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300"
           >
             {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -573,6 +579,7 @@ export default function App() {
           <UploadView
             currentUser={currentUser}
             onRequireAuth={() => setAuthModalOpen(true)}
+            onAuthSuccess={handleAuthSuccess}
             onUploaded={(newVideo) => {
               if (newVideo.status === 'approved') {
                 setFeedTab('foryou');
@@ -599,6 +606,7 @@ export default function App() {
             onUnreadMessagesCountChange={setUnreadMessagesCount}
             onToggleFollow={handleToggleFollow}
             onRequireAuth={() => setAuthModalOpen(true)}
+            onAuthSuccess={handleAuthSuccess}
             onOpenVideoId={handleOpenVideoById}
             onSelectUser={handleSelectUser}
           />
@@ -611,6 +619,7 @@ export default function App() {
             onBackToOwnProfile={() => setViewingUsername(null)}
             onSelectUser={handleSelectUser}
             onRequireAuth={() => setAuthModalOpen(true)}
+            onAuthSuccess={handleAuthSuccess}
             onUserUpdated={(u) => setCurrentUser(u)}
             onLogout={handleLogout}
             onOpenVideo={handleOpenVideoInFeed}
@@ -624,6 +633,7 @@ export default function App() {
           <AdminDashboardView
             currentUser={currentUser}
             onRequireAuth={() => setAuthModalOpen(true)}
+            onAuthSuccess={handleAuthSuccess}
             onModerationChanged={() => void loadFeed(true)}
           />
         )}
@@ -707,6 +717,8 @@ export default function App() {
         onClose={() => setReportVideo(null)}
         onSubmitted={() => showToast('Report submitted for moderation review')}
       />
+
+      <OfflineIndicator />
 
       {toast && (
         <div className="fixed top-16 lg:top-5 right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold shadow-xl">

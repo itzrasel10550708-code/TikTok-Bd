@@ -8,7 +8,8 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 auth.useDeviceLanguage();
 export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({prompt: 'select_account'});
+export const googleSwitchProvider = new GoogleAuthProvider();
+googleSwitchProvider.setCustomParameters({prompt: 'select_account'});
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'itzrasel10550708@gmail.com';
 

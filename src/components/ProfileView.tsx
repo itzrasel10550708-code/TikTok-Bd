@@ -26,6 +26,7 @@ import {
 import {formatCount, formatRelativeTime} from '../lib/format';
 import type {ChatPartnerInfo, UserProfile, VideoItem} from '../types';
 import {Avatar} from './Avatar';
+import {QuickAuthActions} from './QuickAuthActions';
 import {EditVideoModal} from './VideoModals';
 
 interface ProfileViewProps {
@@ -34,6 +35,7 @@ interface ProfileViewProps {
   onBackToOwnProfile: () => void;
   onSelectUser: (username: string) => void;
   onRequireAuth: () => void;
+  onAuthSuccess?: (user: UserProfile) => void;
   onUserUpdated: (user: UserProfile) => void;
   onLogout: () => void;
   onOpenVideo: (video: VideoItem) => void;
@@ -48,6 +50,7 @@ export function ProfileView({
   onBackToOwnProfile,
   onSelectUser,
   onRequireAuth,
+  onAuthSuccess,
   onUserUpdated,
   onLogout,
   onOpenVideo,
@@ -176,15 +179,9 @@ export function ProfileView({
           </div>
           <h2 className="text-xl font-bold">Your TikTok BD Profile</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Sign in with Google or email to customize your profile, manage your uploaded videos, and access your watch history.
+            Jump right in with one tap or sign in with your username and password.
           </p>
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="w-full h-12 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm transition-colors"
-          >
-            Sign In / Register
-          </button>
+          <QuickAuthActions onAuthSuccess={onAuthSuccess} onOpenEmailModal={onRequireAuth} />
         </div>
       </div>
     );

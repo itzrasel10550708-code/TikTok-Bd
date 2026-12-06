@@ -35,6 +35,7 @@ import type {
   UserProfile,
 } from '../types';
 import {Avatar} from './Avatar';
+import {QuickAuthActions} from './QuickAuthActions';
 
 interface InboxViewProps {
   currentUser: UserProfile | null;
@@ -49,6 +50,7 @@ interface InboxViewProps {
   onUnreadMessagesCountChange: (count: number) => void;
   onToggleFollow: (userId: string) => Promise<void>;
   onRequireAuth: () => void;
+  onAuthSuccess?: (user: UserProfile) => void;
   onOpenVideoId: (videoId: string) => void;
   onSelectUser: (username: string) => void;
 }
@@ -65,6 +67,7 @@ export function InboxView({
   unreadMessagesCount,
   onUnreadMessagesCountChange,
   onRequireAuth,
+  onAuthSuccess,
   onOpenVideoId,
   onSelectUser,
 }: InboxViewProps) {
@@ -294,15 +297,9 @@ export function InboxView({
           </div>
           <h2 className="text-xl font-bold">Messages & Activity</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Sign in to chat directly with anyone on TikTok BD and get real-time notifications.
+            Sign in with one tap to chat directly with anyone on TikTok BD and view notifications.
           </p>
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="w-full h-12 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm transition-colors"
-          >
-            Sign In / Register
-          </button>
+          <QuickAuthActions onAuthSuccess={onAuthSuccess} onOpenEmailModal={onRequireAuth} />
         </div>
       </div>
     );

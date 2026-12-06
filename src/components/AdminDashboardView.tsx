@@ -12,7 +12,10 @@ import {
 import {useCallback, useEffect, useState} from 'react';
 import {BOOTSTRAP_ADMIN_EMAIL} from '../lib/firebase';
 import {
+  approveAllPendingVideos,
   fetchAdminOverview,
+  formatFriendlyAuthError,
+  loginWithGoogle,
   moderateVideoByAdmin,
   resolveReportByAdmin,
   setAutoModerateUploads,
@@ -20,16 +23,19 @@ import {
 } from '../lib/firebaseService';
 import {formatCount, formatRelativeTime} from '../lib/format';
 import type {AdminStats, ReportItem, UserProfile, VideoItem, VideoStatus} from '../types';
+import {QuickAuthActions} from './QuickAuthActions';
 
 interface AdminDashboardViewProps {
   currentUser: UserProfile | null;
   onRequireAuth: () => void;
+  onAuthSuccess?: (user: UserProfile) => void;
   onModerationChanged: () => void;
 }
 
 export function AdminDashboardView({
   currentUser,
   onRequireAuth,
+  onAuthSuccess,
   onModerationChanged,
 }: AdminDashboardViewProps) {
   const [tab, setTab] = useState<'moderation' | 'reports' | 'users'>('moderation');
@@ -38,9 +44,10 @@ export function AdminDashboardView({
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [reports, setReports] = useState<ReportItem[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
-  const [autoMod, setAutoMod] = useState(false);
+  const [approvingAll, setApprovingAll] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
   const [error, setError] = useState('');
+  const [switchingGoogle, setSwitchingGoogle] = useState(false);
   const [previewVideo, setPreviewVideo] = useState<{url: string; title: string} | null>(null);
 
   const loadOverview = useCallback(async () => {
@@ -52,7 +59,9 @@ export function AdminDashboardView({
       setVideos(res.videos);
       setReports(res.reports);
       setUsers(res.users);
-      setAutoMod(res.autoModerateUploads);
+      if (res.autoModerateUploads) {
+        setAutoModerateUploads(false).catch(() => {});
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load admin overview.');
     } finally {
@@ -105,16 +114,30 @@ export function AdminDashboardView({
     }
   }
 
-  async function handleToggleAutoMod() {
-    const prev = autoMod;
-    const next = !prev;
-    setAutoMod(next);
+  async function handleApproveAllPending() {
+    setApprovingAll(true);
     setError('');
     try {
-      await setAutoModerateUploads(next);
+      await approveAllPendingVideos();
+      await loadOverview();
+      onModerationChanged();
     } catch (err) {
-      setAutoMod(prev);
-      setError(err instanceof Error ? err.message : 'Failed to update moderation setting.');
+      setError(err instanceof Error ? err.message : 'Failed to approve pending videos.');
+    } finally {
+      setApprovingAll(false);
+    }
+  }
+
+  async function handleSwitchGoogleAccount() {
+    setError('');
+    setSwitchingGoogle(true);
+    try {
+      const profile = await loginWithGoogle(true);
+      onAuthSuccess?.(profile);
+    } catch (err) {
+      setError(formatFriendlyAuthError(err));
+    } finally {
+      setSwitchingGoogle(false);
     }
   }
 
@@ -127,15 +150,15 @@ export function AdminDashboardView({
           </div>
           <h2 className="text-xl font-bold">Admin & Moderation Console</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Sign in with your verified administrator Google account ({BOOTSTRAP_ADMIN_EMAIL}) to access video moderation and report reviews.
+            Sign in with your administrator Google account ({BOOTSTRAP_ADMIN_EMAIL}) to moderate videos and reports.
           </p>
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="w-full h-12 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm"
-          >
-            Sign In
-          </button>
+          <QuickAuthActions
+            googleOnly
+            googleLabel="Sign in with Google"
+            secondaryLabel="Other Sign-In Options"
+            onAuthSuccess={onAuthSuccess}
+            onOpenEmailModal={onRequireAuth}
+          />
         </div>
       </div>
     );
@@ -157,8 +180,22 @@ export function AdminDashboardView({
             </div>
           </div>
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            Your current account does not hold the Firestore admin role. Sign in with the project administrator account ({BOOTSTRAP_ADMIN_EMAIL}) or ask an existing admin to add your UID to the <code className="font-mono-nums text-xs">admins</code> collection.
+            Switch to the administrator Google account ({BOOTSTRAP_ADMIN_EMAIL}) to access moderation controls.
           </p>
+          {error && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs">
+              {error}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleSwitchGoogleAccount}
+            disabled={switchingGoogle}
+            className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+          >
+            {switchingGoogle && <Loader2 className="w-4 h-4 animate-spin" />}
+            Switch Google Account
+          </button>
         </div>
       </div>
     );
@@ -177,15 +214,27 @@ export function AdminDashboardView({
           </p>
         </div>
 
-        <label className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#13161F] border border-slate-200 dark:border-slate-800 cursor-pointer text-xs font-semibold">
-          <input
-            type="checkbox"
-            checked={autoMod}
-            onChange={handleToggleAutoMod}
-            className="accent-emerald-600 w-4 h-4"
-          />
-          Hold new uploads for approval
-        </label>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {stats && stats.pending_videos > 0 && (
+            <button
+              type="button"
+              onClick={handleApproveAllPending}
+              disabled={approvingAll}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors disabled:opacity-60"
+            >
+              {approvingAll ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              )}
+              Approve All Pending ({stats.pending_videos})
+            </button>
+          )}
+          <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#13161F] border border-slate-200 dark:border-slate-800 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            Uploads auto-approved
+          </div>
+        </div>
       </div>
 
       {stats && (

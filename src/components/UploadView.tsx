@@ -3,10 +3,12 @@ import {useEffect, useRef, useState, type ChangeEvent, type FormEvent} from 'rea
 import {uploadVideoToFirebase, type VideoUploadProgress} from '../lib/firebaseService';
 import {checkSupabaseStorageStatus, type SupabaseStorageStatus} from '../lib/supabaseStorage';
 import type {UserProfile, VideoItem} from '../types';
+import {QuickAuthActions} from './QuickAuthActions';
 
 interface UploadViewProps {
   currentUser: UserProfile | null;
   onRequireAuth: () => void;
+  onAuthSuccess?: (user: UserProfile) => void;
   onUploaded: (video: VideoItem) => void;
   onOpenVideo?: (video: VideoItem) => void;
 }
@@ -20,6 +22,7 @@ function formatBytes(bytes: number): string {
 export function UploadView({
   currentUser,
   onRequireAuth,
+  onAuthSuccess,
   onUploaded,
   onOpenVideo,
 }: UploadViewProps) {
@@ -155,15 +158,9 @@ export function UploadView({
           </div>
           <h2 className="text-xl font-bold">Sign in to Upload Short Videos</h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Sign in with Google or email to upload videos directly to Supabase Storage and share them on TikTok BD.
+            Sign in with one tap to upload and share your short videos on TikTok BD.
           </p>
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="w-full h-12 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-sm transition-colors"
-          >
-            Sign In / Register
-          </button>
+          <QuickAuthActions onAuthSuccess={onAuthSuccess} onOpenEmailModal={onRequireAuth} />
         </div>
       </div>
     );

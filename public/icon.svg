@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#131722" />
+      <stop offset="100%" stop-color="#0B0D12" />
+    </linearGradient>
+    <linearGradient id="roseGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="50%" stop-color="#E11D48" />
+      <stop offset="100%" stop-color="#BE123C" />
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed dark canvas -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+
+  <!-- Subtle outer accent ring -->
+  <rect x="20" y="20" width="472" height="472" rx="96" fill="none" stroke="#1E293B" stroke-width="4" />
+
+  <!-- Emerald offset shadow layer (Bangladeshi green + TikTok layered glitch aesthetic) -->
+  <path
+    d="M174 142 C174 128 190 119 202 127 L366 232 C377 239 377 256 366 263 L202 368 C190 376 174 367 174 353 Z"
+    transform="translate(-14, -10)"
+    fill="url(#emeraldGrad)"
+    opacity="0.92"
+  />
+
+  <!-- Primary crimson-rose play glyph -->
+  <path
+    d="M174 142 C174 128 190 119 202 127 L366 232 C377 239 377 256 366 263 L202 368 C190 376 174 367 174 353 Z"
+    transform="translate(8, 6)"
+    fill="url(#roseGrad)"
+  />
+
+  <!-- Crisp inner play highlight -->
+  <path
+    d="M204 176 L320 250 L204 324 Z"
+    fill="#FFFFFF"
+    opacity="0.95"
+  />
+
+  <!-- Compact BD monogram badge at bottom -->
+  <rect x="192" y="388" width="128" height="44" rx="14" fill="#1E293B" stroke="#334155" stroke-width="2" />
+  <text
+    x="256"
+    y="418"
+    text-anchor="middle"
+    font-family="Arial, Helvetica, sans-serif"
+    font-weight="900"
+    font-size="26"
+    letter-spacing="3"
+    fill="#F8FAFC"
+  >BD</text>
+</svg>

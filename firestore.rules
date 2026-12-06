@@ -411,6 +411,11 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidUsername(username) && existing().uid == request.auth.uid;
     }
 
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if false;

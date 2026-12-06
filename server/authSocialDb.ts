@@ -225,7 +225,10 @@ async function mapUserProfileRow(store: SocialDataStore, row: DbUserRow, viewerU
   return {
     id: row.uid,
     uid: row.uid,
-    email: viewerUid === row.uid ? row.email : undefined,
+    email:
+      viewerUid === row.uid && !row.email.endsWith('@local.tiktokbd')
+        ? row.email
+        : undefined,
     username: row.username,
     display_name: row.display_name,
     bio: row.bio,
@@ -524,6 +527,77 @@ export function createAuthAndSocialRouter(
     }
   });
 
+  function sanitizeServerUsername(raw: string): string {
+    const cleaned = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^@/, '')
+      .replace(/[^a-z0-9_]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 20);
+    if (cleaned.length >= 3) return cleaned;
+    return `creator_${crypto.randomBytes(2).toString('hex')}`;
+  }
+
+  async function findUniqueServerUsername(store: SocialDataStore, seed: string): Promise<string> {
+    const base = sanitizeServerUsername(seed);
+    if (await store.isUsernameAvailable(base)) return base;
+    for (let i = 0; i < 6; i++) {
+      const candidate = `${base.slice(0, 18)}_${crypto.randomBytes(2).toString('hex')}`;
+      if (await store.isUsernameAvailable(candidate)) return candidate;
+    }
+    return `creator_${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  router.post('/auth/quick-start', async (req, res) => {
+    if (!hasValidCsrfCheck(req)) {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
+    }
+    const store = await getStoreOrError(res);
+    if (!store) return;
+
+    const body = (req.body || {}) as {displayName?: unknown};
+    const rawName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
+    const seed = rawName || `creator_${crypto.randomBytes(3).toString('hex')}`;
+    const username = await findUniqueServerUsername(store, seed);
+    const displayName = (rawName || `Creator ${username.slice(-4)}`).slice(0, 50);
+    const uid = `srv_${crypto.randomBytes(10).toString('hex')}`;
+    const now = new Date().toISOString();
+
+    const userRow: DbUserRow = {
+      uid,
+      email: `${username}@local.tiktokbd`,
+      username,
+      display_name: displayName,
+      bio: 'Creator on TikTok BD',
+      avatar_url: '',
+      password_hash: hashPassword(crypto.randomBytes(24).toString('hex')),
+      is_banned: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const created = await store.createUser(userRow);
+    if (!created.ok) {
+      res.status(500).json({error: 'Could not create quick account. Please try again.'});
+      return;
+    }
+
+    await createServerNotification(store, {
+      recipientId: uid,
+      actor: null,
+      type: 'system',
+      message: `Welcome to TikTok BD, @${username}! You can customize your name anytime in Profile.`,
+    });
+
+    const token = signSessionToken(uid);
+    setSessionCookie(req, res, token);
+
+    res.status(201).json({user: await mapUserProfileRow(store, userRow, uid)});
+  });
+
   router.post('/auth/register', async (req, res) => {
     if (!hasValidCsrfCheck(req)) {
       res.status(403).json({error: 'Invalid request origin.'});
@@ -533,35 +607,68 @@ export function createAuthAndSocialRouter(
     if (!store) return;
 
     const body = req.body as {
+      identifier?: unknown;
       email?: unknown;
       username?: unknown;
       displayName?: unknown;
       password?: unknown;
     };
 
-    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-    const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+    const rawIdentifier =
+      typeof body.identifier === 'string'
+        ? body.identifier.trim()
+        : typeof body.email === 'string'
+        ? body.email.trim()
+        : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const rawUsername = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
     const displayNameRaw = typeof body.displayName === 'string' ? body.displayName.trim() : '';
     const password = typeof body.password === 'string' ? body.password : '';
 
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 200) {
-      res.status(400).json({error: 'Please enter a valid email address.'});
+    const emailCandidate =
+      rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
+        ? rawEmail
+        : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawIdentifier.toLowerCase())
+        ? rawIdentifier.toLowerCase()
+        : '';
+
+    const explicitUsername = rawUsername || (!emailCandidate ? rawIdentifier.replace(/^@/, '').toLowerCase() : '');
+
+    if (!emailCandidate && !explicitUsername) {
+      res.status(400).json({error: 'Please enter a username or email address.'});
       return;
     }
-    if (!/^[a-z0-9_]{3,24}$/.test(username)) {
-      res.status(400).json({
-        error: 'Username must be 3-24 characters using lowercase letters, numbers, or underscores.',
-      });
+    if (emailCandidate && (emailCandidate.length > 200 || emailCandidate.endsWith('@local.tiktokbd'))) {
+      res.status(400).json({error: 'Please enter a valid personal email address.'});
       return;
     }
-    if (password.length < 6 || password.length > 128) {
-      res.status(400).json({error: 'Password must be between 6 and 128 characters.'});
+    if (password && (password.length < 4 || password.length > 128)) {
+      res.status(400).json({error: 'Password must be at least 4 characters (or leave blank for instant account).'});
       return;
     }
 
+    let username = '';
+    if (explicitUsername) {
+      const cleaned = explicitUsername
+        .replace(/[^a-z0-9_]/g, '_')
+        .replace(/_+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      if (!/^[a-z0-9_]{3,24}$/.test(cleaned)) {
+        res.status(400).json({
+          error: 'Username must be at least 3 letters or numbers (e.g. rasel_bd).',
+        });
+        return;
+      }
+      username = cleaned;
+    } else {
+      username = await findUniqueServerUsername(store, emailCandidate.split('@')[0] || 'creator');
+    }
+
+    const email = emailCandidate || `${username}@local.tiktokbd`;
     const uid = `srv_${crypto.randomBytes(10).toString('hex')}`;
     const displayName = (displayNameRaw || username).slice(0, 50) || username;
     const now = new Date().toISOString();
+    const secretForHash = password || crypto.randomBytes(24).toString('hex');
     const userRow: DbUserRow = {
       uid,
       email,
@@ -569,7 +676,7 @@ export function createAuthAndSocialRouter(
       display_name: displayName,
       bio: 'Creator on TikTok BD',
       avatar_url: '',
-      password_hash: hashPassword(password),
+      password_hash: hashPassword(secretForHash),
       is_banned: 0,
       created_at: now,
       updated_at: now,
@@ -582,7 +689,7 @@ export function createAuthAndSocialRouter(
           error: 'An account with this email already exists. Try signing in instead.',
         });
       } else {
-        res.status(409).json({error: 'This username is already taken.'});
+        res.status(409).json({error: 'This username is already taken. Try signing in or pick another.'});
       }
       return;
     }
@@ -598,6 +705,96 @@ export function createAuthAndSocialRouter(
     setSessionCookie(req, res, token);
 
     res.status(201).json({user: await mapUserProfileRow(store, userRow, uid)});
+  });
+
+  router.post('/auth/continue-email', async (req, res) => {
+    if (!hasValidCsrfCheck(req)) {
+      res.status(403).json({error: 'Invalid request origin.'});
+      return;
+    }
+    const store = await getStoreOrError(res);
+    if (!store) return;
+
+    const body = req.body as {email?: unknown; identifier?: unknown; password?: unknown};
+    const rawEmail =
+      typeof body.email === 'string'
+        ? body.email
+        : typeof body.identifier === 'string'
+        ? body.identifier
+        : '';
+    const email = rawEmail.trim().toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (
+      !email ||
+      email.length > 200 ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      email.endsWith('@local.tiktokbd')
+    ) {
+      res.status(400).json({error: 'Please enter a valid personal email address.'});
+      return;
+    }
+    if (password && (password.length < 4 || password.length > 128)) {
+      res.status(400).json({error: 'Password must be at least 4 characters (or leave blank for instant account).'});
+      return;
+    }
+
+    const existing = await store.getUserByIdentifier(email);
+    if (existing) {
+      if (!password) {
+        res.status(401).json({
+          error: 'This email already has an account. Tap Continue with Gmail / Google above or enter your password.',
+        });
+        return;
+      }
+      if (!verifyPassword(password, existing.password_hash)) {
+        res.status(401).json({error: 'Incorrect password for this email.'});
+        return;
+      }
+      if (existing.is_banned) {
+        res.status(403).json({error: 'This account has been suspended.'});
+        return;
+      }
+      const token = signSessionToken(existing.uid);
+      setSessionCookie(req, res, token);
+      res.json({user: await mapUserProfileRow(store, existing, existing.uid), created: false});
+      return;
+    }
+
+    const username = await findUniqueServerUsername(store, email.split('@')[0] || 'creator');
+    const displayName = (email.split('@')[0] || username).trim().slice(0, 50) || username;
+    const uid = `srv_${crypto.randomBytes(10).toString('hex')}`;
+    const now = new Date().toISOString();
+    const secretForHash = password || crypto.randomBytes(24).toString('hex');
+    const userRow: DbUserRow = {
+      uid,
+      email,
+      username,
+      display_name: displayName,
+      bio: 'Creator on TikTok BD',
+      avatar_url: '',
+      password_hash: hashPassword(secretForHash),
+      is_banned: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const created = await store.createUser(userRow);
+    if (!created.ok) {
+      res.status(409).json({error: 'An account with this email already exists. Try again.'});
+      return;
+    }
+
+    await createServerNotification(store, {
+      recipientId: uid,
+      actor: null,
+      type: 'system',
+      message: `Welcome to TikTok BD, @${username}! Your account was created automatically.`,
+    });
+
+    const token = signSessionToken(uid);
+    setSessionCookie(req, res, token);
+    res.status(201).json({user: await mapUserProfileRow(store, userRow, uid), created: true});
   });
 
   router.post('/auth/login', async (req, res) => {

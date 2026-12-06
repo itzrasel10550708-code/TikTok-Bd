@@ -64,7 +64,9 @@ export function VideoFeed({
 }: VideoFeedProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
-  const [muted, setMuted] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const [needsTapForAudio, setNeedsTapForAudio] = useState(false);
+  const userMutedRef = useRef(false);
   const [mobileCommentsVideo, setMobileCommentsVideo] = useState<VideoItem | null>(null);
   const viewedIdsRef = useRef<Set<string>>(new Set());
   const appliedInitialIdRef = useRef<string | null>(null);
@@ -159,6 +161,55 @@ export function VideoFeed({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeIndex, scrollToIndex]);
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      userMutedRef.current = next;
+      if (!next) {
+        setNeedsTapForAudio(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleAutoplayAudioBlocked = useCallback(() => {
+    if (!userMutedRef.current) {
+      setNeedsTapForAudio(true);
+      setMuted(true);
+    }
+  }, []);
+
+  const handleUnlockAudio = useCallback(() => {
+    if (userMutedRef.current) return;
+    setNeedsTapForAudio(false);
+    setMuted(false);
+    const activeSlide = containerRef.current?.children[activeIndex] as HTMLElement | undefined;
+    const vid = activeSlide?.querySelector('video');
+    if (vid) {
+      vid.defaultMuted = false;
+      vid.muted = false;
+      vid.volume = 1;
+      if (vid.paused) {
+        void vid.play().catch(() => {});
+      }
+    }
+  }, [activeIndex]);
+
+  useEffect(() => {
+    if (!needsTapForAudio) return;
+    function onFirstGesture(e: Event) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-mute-toggle="true"]')) return;
+      handleUnlockAudio();
+    }
+    window.addEventListener('pointerdown', onFirstGesture, {capture: true, passive: true});
+    window.addEventListener('keydown', onFirstGesture, {capture: true, passive: true});
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture, {capture: true});
+      window.removeEventListener('keydown', onFirstGesture, {capture: true});
+    };
+  }, [needsTapForAudio, handleUnlockAudio]);
 
   const activeVideo = videos[activeIndex] || null;
 
@@ -282,8 +333,11 @@ export function VideoFeed({
                 isActive={index === activeIndex}
                 isNext={index === activeIndex + 1}
                 muted={muted}
+                needsTapForAudio={needsTapForAudio}
                 currentUser={currentUser}
-                onToggleMute={() => setMuted((m) => !m)}
+                onToggleMute={handleToggleMute}
+                onAutoplayAudioBlocked={handleAutoplayAudioBlocked}
+                onUnlockAudio={handleUnlockAudio}
                 onToggleLike={() => onToggleLike(video)}
                 onToggleFollow={() => onToggleFollow(video.user_id)}
                 onOpenComments={() => setMobileCommentsVideo(video)}
@@ -347,8 +401,11 @@ interface VideoSlideProps {
   isActive: boolean;
   isNext: boolean;
   muted: boolean;
+  needsTapForAudio: boolean;
   currentUser: UserProfile | null;
   onToggleMute: () => void;
+  onAutoplayAudioBlocked: () => void;
+  onUnlockAudio: () => void;
   onToggleLike: () => void;
   onToggleFollow: () => void;
   onOpenComments: () => void;
@@ -380,8 +437,11 @@ function VideoSlide({
   isActive,
   isNext,
   muted,
+  needsTapForAudio,
   currentUser,
   onToggleMute,
+  onAutoplayAudioBlocked,
+  onUnlockAudio,
   onToggleLike,
   onToggleFollow,
   onOpenComments,
@@ -410,8 +470,9 @@ function VideoSlide({
 
   const applyMobileInlineAttributes = useCallback(
     (el: HTMLVideoElement) => {
-      el.defaultMuted = true;
+      el.defaultMuted = muted;
       el.muted = muted;
+      el.volume = 1;
       el.playsInline = true;
       el.setAttribute('playsinline', '');
       el.setAttribute('webkit-playsinline', 'true');
@@ -434,6 +495,26 @@ function VideoSlide({
           .catch((err: unknown) => {
             const name = err && typeof err === 'object' && 'name' in err ? String((err as {name: string}).name) : '';
             if (name === 'AbortError') return;
+            if (!el.muted) {
+              // Browser blocked unmuted autoplay before first interaction:
+              // play muted right away and auto-unmute on first tap anywhere
+              el.defaultMuted = true;
+              el.muted = true;
+              onAutoplayAudioBlocked();
+              const mutedRetry = el.play();
+              if (mutedRetry && typeof mutedRetry.catch === 'function') {
+                mutedRetry
+                  .then(() => {
+                    setPaused(false);
+                    setIsBuffering(false);
+                  })
+                  .catch(() => {
+                    setPaused(true);
+                    setIsBuffering(false);
+                  });
+              }
+              return;
+            }
             setPaused(true);
             setIsBuffering(false);
           });
@@ -441,7 +522,7 @@ function VideoSlide({
         setPaused(false);
       }
     },
-    [applyMobileInlineAttributes]
+    [applyMobileInlineAttributes, onAutoplayAudioBlocked]
   );
 
   useEffect(() => {
@@ -466,11 +547,17 @@ function VideoSlide({
     if (!el) return;
     el.defaultMuted = muted;
     el.muted = muted;
+    if (!muted) {
+      el.volume = 1;
+    }
   }, [muted]);
 
   function togglePlayPause() {
     const el = videoRef.current;
     if (!el) return;
+    if (needsTapForAudio) {
+      onUnlockAudio();
+    }
     if (el.paused) {
       userPausedRef.current = false;
       attemptPlay(el);
@@ -482,6 +569,9 @@ function VideoSlide({
   }
 
   function handleVideoTap() {
+    if (needsTapForAudio) {
+      onUnlockAudio();
+    }
     const now = Date.now();
     if (now - lastTapRef.current < 280) {
       setShowHeartBurst(true);
@@ -767,6 +857,7 @@ function VideoSlide({
 
           <button
             type="button"
+            data-mute-toggle="true"
             onClick={onToggleMute}
             aria-label={muted ? 'Unmute video' : 'Mute video'}
             className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center"

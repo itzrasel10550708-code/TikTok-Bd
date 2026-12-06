@@ -91,90 +91,124 @@ class ChatSocketClient {
     }
   }
 
+  private wsCapability: boolean | null = null;
+  private capabilityChecked = false;
+
+  private async checkWsSupported(): Promise<boolean> {
+    if (typeof window === 'undefined') return false;
+    if (window.location.hostname.endsWith('.vercel.app')) {
+      this.wsCapability = false;
+      this.capabilityChecked = true;
+      return false;
+    }
+    if (this.capabilityChecked) {
+      return Boolean(this.wsCapability);
+    }
+    try {
+      const res = await fetch('/api/health', {cache: 'no-store'});
+      if (res.ok) {
+        const data = (await res.json()) as {ws?: boolean};
+        this.wsCapability = data.ws !== false;
+        this.capabilityChecked = true;
+        return Boolean(this.wsCapability);
+      }
+    } catch {
+      // Ignore probe error
+    }
+    this.wsCapability = true;
+    this.capabilityChecked = true;
+    return true;
+  }
+
   private openSocket() {
     const uid = this.activeUid;
     if (!uid) return;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    void this.checkWsSupported().then((supported) => {
+      if (!supported || this.activeUid !== uid) return;
+      if (this.ws && this.ws.readyState <= WebSocket.OPEN) return;
 
-    let sock: WebSocket;
-    try {
-      sock = new WebSocket(wsUrl);
-    } catch {
-      this.scheduleReconnect();
-      return;
-    }
-    this.ws = sock;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
 
-    sock.onopen = async () => {
-      if (this.ws !== sock || this.activeUid !== uid) return;
-      const wasReconnect = this.hasConnectedOnce;
-      this.hasConnectedOnce = true;
-      this.attempt = 0;
+      let sock: WebSocket;
+      try {
+        sock = new WebSocket(wsUrl);
+      } catch {
+        this.scheduleReconnect();
+        return;
+      }
+      this.ws = sock;
 
-      if (auth.currentUser && auth.currentUser.uid === uid) {
-        try {
-          const token = await auth.currentUser.getIdToken();
+      sock.onopen = async () => {
+        if (this.ws !== sock || this.activeUid !== uid) return;
+        const wasReconnect = this.hasConnectedOnce;
+        this.hasConnectedOnce = true;
+        this.attempt = 0;
+
+        if (auth.currentUser && auth.currentUser.uid === uid) {
+          try {
+            const token = await auth.currentUser.getIdToken();
+            if (sock.readyState === WebSocket.OPEN) {
+              sock.send(JSON.stringify({type: 'auth', token}));
+            }
+          } catch {
+            // Ignore token retrieval failure
+          }
+        }
+
+        if (this.pingTimer) clearInterval(this.pingTimer);
+        this.pingTimer = setInterval(() => {
           if (sock.readyState === WebSocket.OPEN) {
-            sock.send(JSON.stringify({type: 'auth', token}));
+            try {
+              sock.send(JSON.stringify({type: 'ping'}));
+            } catch {
+              // Ignore
+            }
+          }
+        }, 25000);
+
+        if (wasReconnect) {
+          this.emit({type: 'reconnected'});
+        }
+      };
+
+      sock.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(String(evt.data)) as ChatWsEvent & {type?: string};
+          if (data.type === 'auth:ok') {
+            this.isAuthed = true;
+            this.emit(data as ChatWsEvent);
+          } else if (
+            data.type === 'message:new' ||
+            data.type === 'messages:read' ||
+            data.type === 'typing'
+          ) {
+            this.emit(data as ChatWsEvent);
           }
         } catch {
-          // Ignore token retrieval failure
+          // Ignore malformed messages
         }
-      }
+      };
 
-      if (this.pingTimer) clearInterval(this.pingTimer);
-      this.pingTimer = setInterval(() => {
-        if (sock.readyState === WebSocket.OPEN) {
-          try {
-            sock.send(JSON.stringify({type: 'ping'}));
-          } catch {
-            // Ignore
-          }
+      sock.onclose = () => {
+        if (this.pingTimer) {
+          clearInterval(this.pingTimer);
+          this.pingTimer = null;
         }
-      }, 25000);
-
-      if (wasReconnect) {
-        this.emit({type: 'reconnected'});
-      }
-    };
-
-    sock.onmessage = (evt) => {
-      try {
-        const data = JSON.parse(String(evt.data)) as ChatWsEvent & {type?: string};
-        if (data.type === 'auth:ok') {
-          this.isAuthed = true;
-          this.emit(data as ChatWsEvent);
-        } else if (
-          data.type === 'message:new' ||
-          data.type === 'messages:read' ||
-          data.type === 'typing'
-        ) {
-          this.emit(data as ChatWsEvent);
+        if (this.ws === sock) {
+          this.ws = null;
+          this.isAuthed = false;
         }
-      } catch {
-        // Ignore malformed messages
-      }
-    };
+        if (this.activeUid === uid && this.hasConnectedOnce) {
+          this.scheduleReconnect();
+        }
+      };
 
-    sock.onclose = () => {
-      if (this.pingTimer) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      if (this.ws === sock) {
-        this.ws = null;
-        this.isAuthed = false;
-      }
-      if (this.activeUid === uid) {
-        this.scheduleReconnect();
-      }
-    };
-
-    sock.onerror = () => {
-      // Close event handles reconnect backoff
-    };
+      sock.onerror = () => {
+        // Close event handles cleanup
+      };
+    });
   }
 
   private scheduleReconnect() {

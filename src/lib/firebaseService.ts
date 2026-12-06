@@ -49,6 +49,7 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   db,
   googleProvider,
+  googleSwitchProvider,
   handleFirestoreError,
   OperationType,
 } from './firebase';
@@ -398,7 +399,7 @@ async function ensureUserProfileInternal(
       .trim()
       .slice(0, 50) || username;
   const avatarUrl = (fbUser.photoURL || '').slice(0, 1000);
-  const email = (fbUser.email || '').slice(0, 200);
+  const email = (fbUser.email || `${username}@local.tiktokbd`).slice(0, 200);
 
   const batch = writeBatch(db);
   batch.set(userRef, {
@@ -481,74 +482,167 @@ export async function completeGoogleRedirectSignIn(): Promise<UserProfile | null
   return null;
 }
 
-export async function loginWithGoogle(): Promise<UserProfile> {
+export function formatFriendlyAuthError(err: unknown): string {
+  const combined = getAuthErrorCodeAndMsg(err);
+  const raw = err instanceof Error ? err.message : 'Sign-in failed. Please try again.';
+
+  if (
+    combined.includes('auth/operation-not-allowed') ||
+    combined.includes('auth/admin-restricted-operation') ||
+    combined.includes('PASSWORD_LOGIN_DISABLED') ||
+    combined.includes('OPERATION_NOT_ALLOWED')
+  ) {
+    return 'Please use Continue with Google or Quick Guest Sign-In above, or create a username account.';
+  }
+  if (combined.includes('auth/unauthorized-domain')) {
+    return 'Google sign-in is not available on this custom host. Use Quick Guest Sign-In or a username & password.';
+  }
+  if (combined.includes('auth/popup-closed-by-user')) {
+    return 'Sign-in popup was closed before finishing.';
+  }
+  if (combined.includes('auth/cancelled-popup-request')) {
+    return 'Previous sign-in window was closed. Please tap Continue with Google once more.';
+  }
+  if (combined.includes('auth/popup-blocked')) {
+    return 'Popup was blocked by your browser. Allow popups or tap Quick Guest Sign-In.';
+  }
+  if (
+    combined.includes('auth/invalid-credential') ||
+    combined.includes('auth/wrong-password')
+  ) {
+    return 'Incorrect username/email or password.';
+  }
+  if (combined.includes('auth/user-not-found')) {
+    return 'No account found with that username or email. Switch to New Account to create one.';
+  }
+  if (combined.includes('auth/invalid-email')) {
+    return 'Please enter a valid email address or username.';
+  }
+  if (combined.includes('auth/email-already-in-use')) {
+    return 'An account with this email already exists. Try signing in instead.';
+  }
+  if (combined.includes('auth/weak-password')) {
+    return 'Please choose a stronger password (at least 6 characters for email signup).';
+  }
+  if (combined.includes('auth/too-many-requests')) {
+    return 'Too many attempts. Please wait a moment and try again.';
+  }
+  if (combined.includes('auth/user-disabled')) {
+    return 'This account has been suspended.';
+  }
+  if (combined.includes('auth/network-request-failed')) {
+    return 'Network error while signing in. Please check your connection.';
+  }
+  return raw;
+}
+
+export async function loginWithGoogle(switchAccount = false): Promise<UserProfile> {
   hasServerSession = false;
+  const provider = switchAccount ? googleSwitchProvider : googleProvider;
   try {
-    const cred = await signInWithPopup(auth, googleProvider);
+    const cred = await signInWithPopup(auth, provider);
     return ensureUserProfile(cred.user);
   } catch (err) {
     const combined = getAuthErrorCodeAndMsg(err);
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
     if (
-      combined.includes('auth/popup-blocked') ||
-      combined.includes('auth/operation-not-supported-in-this-environment') ||
-      combined.includes('auth/cancelled-popup-request')
+      !inIframe &&
+      (combined.includes('auth/popup-blocked') ||
+        combined.includes('auth/operation-not-supported-in-this-environment'))
     ) {
-      await signInWithRedirect(auth, googleProvider);
+      await signInWithRedirect(auth, provider);
       return new Promise<UserProfile>(() => {});
     }
     throw err;
   }
 }
 
+export async function quickStartLogin(displayName?: string): Promise<UserProfile> {
+  const res = await serverApiFetch<{user: UserProfile}>('/api/auth/quick-start', {
+    method: 'POST',
+    body: JSON.stringify({displayName: displayName?.trim() || ''}),
+  });
+  hasServerSession = true;
+  return res.user;
+}
+
 export async function loginWithEmailPassword(identifier: string, password: string): Promise<UserProfile> {
   const cleanIdentifier = identifier.trim();
   if (!cleanIdentifier) {
-    throw new Error('Please enter your email address or username.');
-  }
-  if (!password) {
-    throw new Error('Please enter your password.');
+    throw new Error('Please enter your Gmail / email or username.');
   }
 
   const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanIdentifier);
   if (looksLikeEmail) {
+    if (!password) {
+      const res = await serverApiFetch<{user: UserProfile}>('/api/auth/continue-email', {
+        method: 'POST',
+        body: JSON.stringify({email: cleanIdentifier, password: ''}),
+      });
+      hasServerSession = true;
+      return res.user;
+    }
+
     try {
       const cred = await signInWithEmailAndPassword(auth, cleanIdentifier, password);
       hasServerSession = false;
       return ensureUserProfile(cred.user);
     } catch (err) {
       const combined = getAuthErrorCodeAndMsg(err);
-      const shouldCheckServer =
-        isEmailPasswordDisabledError(err) ||
-        combined.includes('auth/user-not-found') ||
-        combined.includes('auth/invalid-credential');
+      const isDisabledOrMissing =
+        isEmailPasswordDisabledError(err) || combined.includes('auth/user-not-found');
+      const isInvalidCred = combined.includes('auth/invalid-credential');
 
-      if (!shouldCheckServer) {
+      if (!isDisabledOrMissing && !isInvalidCred) {
         throw err;
       }
 
-      const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({identifier: cleanIdentifier, password}),
-      });
-      hasServerSession = true;
-      return res.user;
+      if (isDisabledOrMissing) {
+        const res = await serverApiFetch<{user: UserProfile}>('/api/auth/continue-email', {
+          method: 'POST',
+          body: JSON.stringify({email: cleanIdentifier, password}),
+        });
+        hasServerSession = true;
+        return res.user;
+      }
+
+      // Firebase Email/Password is enabled and returned invalid-credential:
+      // check existing server account (e.g. <6 char password) without creating duplicates
+      try {
+        const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({identifier: cleanIdentifier, password}),
+        });
+        hasServerSession = true;
+        return res.user;
+      } catch {
+        throw new Error('Incorrect email or password.');
+      }
     }
   }
+
+  if (!password) {
+    throw new Error('Please enter your password (or use New Account to open without password).');
+  }
+
+  const normalizedHandle = cleanIdentifier
+    .replace(/^@/, '')
+    .toLowerCase()
+    .replace(/\s+/g, '_');
 
   try {
     const res = await serverApiFetch<{user: UserProfile}>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({identifier: cleanIdentifier, password}),
+      body: JSON.stringify({identifier: normalizedHandle, password}),
     });
     hasServerSession = true;
     return res.user;
   } catch (err) {
-    const cleanUsername = cleanIdentifier.replace(/^@/, '').toLowerCase();
-    if (/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
-      const fsUname = await getDoc(doc(db, 'usernames', cleanUsername)).catch(() => null);
+    if (/^[a-z0-9_]{3,24}$/.test(normalizedHandle)) {
+      const fsUname = await getDoc(doc(db, 'usernames', normalizedHandle)).catch(() => null);
       if (fsUname?.exists()) {
         throw new Error(
-          'This account uses email sign-in. Please enter your email address or tap Continue with Google.'
+          'This account uses Google Sign-In or Email. Tap Continue with Gmail / Google or enter your email.'
         );
       }
     }
@@ -557,21 +651,69 @@ export async function loginWithEmailPassword(identifier: string, password: strin
 }
 
 export async function registerWithEmailPassword(
-  email: string,
-  username: string,
-  displayName: string,
-  password: string
+  identifier: string,
+  password: string,
+  optionalMeta?: {username?: string; displayName?: string}
 ): Promise<{needsVerification: boolean; profile?: UserProfile}> {
-  const cleanEmail = email.trim();
-  const cleanUsername = username.trim().toLowerCase();
-  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    throw new Error('Please enter a valid email address.');
+  const cleanIdentifier = identifier.trim();
+  if (!cleanIdentifier) {
+    throw new Error('Please enter a Gmail / email or username.');
   }
+  if (password && password.length < 4) {
+    throw new Error('Password must be at least 4 characters (or leave it blank).');
+  }
+
+  const looksLikeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanIdentifier);
+
+  if (looksLikeEmail) {
+    const seed = optionalMeta?.username || cleanIdentifier.split('@')[0] || 'creator';
+    const cleanUsername = await findAvailableUsername(seed);
+    const cleanDisplayName =
+      (optionalMeta?.displayName || cleanIdentifier.split('@')[0] || cleanUsername)
+        .trim()
+        .slice(0, 50) || cleanUsername;
+
+    if (password.length >= 6) {
+      const emailKey = cleanIdentifier.toLowerCase();
+      pendingSignupMeta.set(emailKey, {username: cleanUsername, displayName: cleanDisplayName});
+      try {
+        const cred = await createUserWithEmailAndPassword(auth, cleanIdentifier, password);
+        hasServerSession = false;
+        await updateProfile(cred.user, {displayName: cleanDisplayName}).catch(() => {});
+        const profile = await ensureUserProfile(cred.user, cleanUsername, cleanDisplayName);
+        sendEmailVerification(cred.user).catch(() => {});
+        return {needsVerification: false, profile};
+      } catch (err) {
+        pendingSignupMeta.delete(emailKey);
+        if (!isEmailPasswordDisabledError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    const res = await serverApiFetch<{user: UserProfile}>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        identifier: cleanIdentifier,
+        email: cleanIdentifier,
+        displayName: cleanDisplayName,
+        password,
+      }),
+    });
+    hasServerSession = true;
+    return {needsVerification: false, profile: res.user};
+  }
+
+  const rawHandle = cleanIdentifier.replace(/^@/, '').trim();
+  const cleanUsername = rawHandle
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+
   if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
-    throw new Error('Username must be 3-24 characters using lowercase letters, numbers, or underscores.');
-  }
-  if (password.length < 6) {
-    throw new Error('Password must be at least 6 characters long.');
+    throw new Error('Username must be at least 3 letters or numbers (e.g. rasel_bd).');
   }
 
   const [unameSnap, serverCheck] = await Promise.all([
@@ -581,51 +723,33 @@ export async function registerWithEmailPassword(
     ).catch(() => ({available: true})),
   ]);
   if (unameSnap?.exists() || !serverCheck.available) {
-    throw new Error('This username is already taken.');
+    throw new Error('This username is already taken. Try signing in instead.');
   }
 
-  const cleanDisplayName = (displayName || cleanUsername).trim().slice(0, 50) || cleanUsername;
-  const emailKey = cleanEmail.toLowerCase();
-  pendingSignupMeta.set(emailKey, {username: cleanUsername, displayName: cleanDisplayName});
-
-  try {
-    const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-    hasServerSession = false;
-    await updateProfile(cred.user, {displayName: cleanDisplayName}).catch(() => {});
-    const profile = await ensureUserProfile(cred.user, cleanUsername, cleanDisplayName);
-    sendEmailVerification(cred.user).catch(() => {});
-    return {needsVerification: false, profile};
-  } catch (err) {
-    pendingSignupMeta.delete(emailKey);
-    if (isEmailPasswordDisabledError(err)) {
-      const res = await serverApiFetch<{user: UserProfile}>('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          email: cleanEmail,
-          username: cleanUsername,
-          displayName: cleanDisplayName,
-          password,
-        }),
-      });
-      hasServerSession = true;
-      return {needsVerification: false, profile: res.user};
-    }
-    throw err;
-  }
+  const cleanDisplayName = (optionalMeta?.displayName || rawHandle || cleanUsername).slice(0, 50);
+  const res = await serverApiFetch<{user: UserProfile}>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      identifier: cleanUsername,
+      username: cleanUsername,
+      displayName: cleanDisplayName,
+      password,
+    }),
+  });
+  hasServerSession = true;
+  return {needsVerification: false, profile: res.user};
 }
 
 export async function sendPasswordReset(email: string): Promise<void> {
   const cleanEmail = email.trim();
   if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    throw new Error('Please enter your email address first.');
+    throw new Error('Enter your email address above first.');
   }
   try {
     await sendPasswordResetEmail(auth, cleanEmail);
   } catch (err) {
     if (isEmailPasswordDisabledError(err)) {
-      throw new Error(
-        'Email password reset links require Email/Password provider in Firebase Console, or you can sign in with Google.'
-      );
+      throw new Error('Use Continue with Google to sign in with your Google account.');
     }
     throw err;
   }
@@ -1170,16 +1294,8 @@ export async function uploadVideoToFirebase(
     return res.video;
   }
 
-  // Check moderation setting
-  let initialStatus: 'approved' | 'pending' = 'approved';
-  try {
-    const settingSnap = await getDoc(doc(db, 'appSettings', 'moderation'));
-    if (settingSnap.exists() && settingSnap.data().autoModerateUploads === true) {
-      initialStatus = 'pending';
-    }
-  } catch {
-    // Default approved
-  }
+  // All user uploads are published and auto-approved immediately
+  const initialStatus = 'approved' as const;
 
   const batch = writeBatch(db);
   batch.set(videoDocRef, {
@@ -1211,16 +1327,6 @@ export async function uploadVideoToFirebase(
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `videos/${videoId}`);
-  }
-
-  if (initialStatus === 'pending') {
-    await createNotificationDoc({
-      recipientId: user.uid,
-      actor: null,
-      type: 'moderation',
-      video: {id: videoId, title: cleanTitle, thumbnail_url: thumbnailUrl},
-      message: `Your video "${cleanTitle.slice(0, 60)}" was uploaded and is awaiting moderation approval.`,
-    });
   }
 
   onProgress({
@@ -2118,6 +2224,33 @@ export async function setAutoModerateUploads(enabled: boolean): Promise<void> {
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'appSettings/moderation');
   }
+}
+
+export async function approveAllPendingVideos(): Promise<number> {
+  let pendingSnap;
+  try {
+    pendingSnap = await getDocs(
+      query(collection(db, 'videos'), where('status', '==', 'pending'), limit(100))
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'videos');
+  }
+  if (pendingSnap.empty) return 0;
+
+  const batch = writeBatch(db);
+  for (const d of pendingSnap.docs) {
+    batch.update(d.ref, {
+      status: 'approved',
+      moderationNote: '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'videos');
+  }
+  return pendingSnap.size;
 }
 
 export async function moderateVideoByAdmin(
